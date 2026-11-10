@@ -3,18 +3,23 @@
 //
 // How it works:
 //   1. When the game creates a pixel shader whose compiled form names
-//      "TemporalAA_Motion", that shader is its TAA pass. Several variants
-//      exist, all of them are remembered.
+//      "TemporalAA_Motion", that shader is one of its TAA passes. There are
+//      dozens of variants, all of them are remembered.
 //   2. On every draw the add-on asks Direct3D 11 which pixel shader is bound.
-//      On a TAA draw it takes note of the render target the pass writes (the
-//      frame) and of the motion vector texture the pass reads (slot t86).
-//   3. At the next draw after that, the TAA pass and whatever the DLSS mod does
-//      with it are finished and nothing has been drawn on the frame yet. The
-//      frame is copied, blurred along the motion vectors by a compute shader
-//      and copied back.
+//      On a TAA draw it takes note of the frame the pass writes, the motion
+//      vectors (t86) and depth (t87) it reads, and it copies the three
+//      constant buffers the sky's motion is worked out from.
+//   3. The blur runs at one of two points, "Blur point" in the overlay:
+//        After TAA     right after the TAA draw, on the frame it wrote.
+//        At composite  on the draw that reads that frame, on whatever texture
+//                      that draw reads once the DLSS mod has had its say. This
+//                      is the one that works when DLSS upscales.
+//      The frame is copied, blurred along the motion vectors by a compute
+//      shader, and copied back.
 //
 // This add-on is named so that it loads before the DLSS mod. That way it sees
-// the TAA draw even when the DLSS mod takes it over.
+// the TAA draw even when the DLSS mod takes it over. The handlers that must
+// run after the DLSS mod's are registered later, once everything has loaded.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -23,7 +28,7 @@
 #include <imgui.h>
 #include <reshade.hpp>
 
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <wrl/client.h>
 
 #include <motionblur.h> // generated from shaders/motionblur.hlsl: motionblur_cs
@@ -37,13 +42,18 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 using namespace reshade::api;
 
 #ifndef ACMB_GAME
 #define ACMB_GAME "Origins and Odyssey"
+#endif
+#ifndef ACMB_DEFAULT_MODE
+#define ACMB_DEFAULT_MODE 0
 #endif
 
 extern "C" __declspec(dllexport) const char *NAME = "Motion Blur (" ACMB_GAME ")";
@@ -61,22 +71,28 @@ struct settings
     std::atomic<float> strength{0.5f}; // shutter, 0..1
     std::atomic<float> limit{0.04f};   // longest blur, fraction of the screen height
     std::atomic<int> samples{16};
+    std::atomic<bool> sky{true};       // blur the sky too
+    std::atomic<int> mode{ACMB_DEFAULT_MODE}; // 0 = after TAA, 1 = at composite
     std::atomic<bool> debug{false};    // show the decoded motion vectors
 };
 static settings g_settings;
 
 static void load_settings()
 {
-    int enabled = 1, strength = 50, limit = 4, samples = 16, debug = 0;
+    int enabled = 1, strength = 50, limit = 4, samples = 16, sky = 1, mode = ACMB_DEFAULT_MODE, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "MotionBlur", strength);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
     reshade::get_config_value(nullptr, SECTION, "Samples", samples);
+    reshade::get_config_value(nullptr, SECTION, "SkyBlur", sky);
+    reshade::get_config_value(nullptr, SECTION, "Mode", mode);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
     g_settings.enabled = enabled != 0;
     g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 15)) / 100.0f;
     g_settings.samples = std::clamp(samples, 4, 32);
+    g_settings.sky = sky != 0;
+    g_settings.mode = std::clamp(mode, 0, 1);
     g_settings.debug = debug != 0;
 }
 
@@ -118,10 +134,10 @@ static void open_log(HMODULE module)
 }
 
 //----------------------------------------------------------------------------
-// The TAA pixel shaders, found when the game creates them.
+// The TAA pixel shaders, found when the game creates them. The game has dozens
+// of variants, one per quality setting and feature mix, so the set has no
+// fixed size.
 
-// The game has dozens of TAA variants, one per quality setting and feature
-// mix, so the set has no fixed size.
 static std::unordered_set<void *> g_taa_ps;
 static std::shared_mutex g_taa_mutex;
 static unsigned g_taa_found = 0;
@@ -166,18 +182,13 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
         const shader_desc *desc = static_cast<const shader_desc *>(subobjects[i].data);
         if (!desc || !desc->code || desc->code_size == 0)
             continue;
-        if (!contains(desc->code, desc->code_size, "TemporalAA"))
+        if (!contains(desc->code, desc->code_size, "TemporalAA_Motion"))
             continue;
-        const bool motion = contains(desc->code, desc->code_size, "TemporalAA_Motion");
-        const bool color = contains(desc->code, desc->code_size, "TemporalAA_Color");
-        const bool depth = contains(desc->code, desc->code_size, "TemporalAA_Depth");
-        if (motion)
-        {
-            if (g_taa_found < 6)
-                mb_log("TAA pixel shader %p: motion=%d color=%d depth=%d", reinterpret_cast<void *>(pipe.handle),
-                       motion, color, depth);
-            add_taa_ps(reinterpret_cast<void *>(pipe.handle));
-        }
+        if (g_taa_found < 6)
+            mb_log("TAA pixel shader %p: color=%d depth=%d", reinterpret_cast<void *>(pipe.handle),
+                   contains(desc->code, desc->code_size, "TemporalAA_Color"),
+                   contains(desc->code, desc->code_size, "TemporalAA_Depth"));
+        add_taa_ps(reinterpret_cast<void *>(pipe.handle));
     }
 }
 
@@ -190,6 +201,7 @@ static void on_destroy_pipeline(device *, pipeline pipe)
 // Direct3D 11 objects
 
 static std::mutex g_state_mutex; // the add-on's own state; draws can come from several threads
+
 static ComPtr<ID3D11Device> g_dev;
 static ComPtr<ID3D11ComputeShader> g_cs;
 static ComPtr<ID3D11Buffer> g_cb;
@@ -201,17 +213,32 @@ static UINT g_width = 0, g_height = 0;
 static DXGI_FORMAT g_tex_format = DXGI_FORMAT_UNKNOWN, g_view_format = DXGI_FORMAT_UNKNOWN;
 static bool g_unsupported = false;
 
-// What the TAA draw gave us, used at the next draw.
+// Copies of the constant buffers the TAA shader reads (slots 2, 4 and 6), made
+// at the TAA draw. The sky's motion is worked out from them.
+static const UINT COPY_SLOT[3] = {2, 4, 6};
+static const UINT COPY_BYTES[3] = {72 * 16, 16 * 16, 8 * 16};
+static ComPtr<ID3D11Buffer> g_ccopy[3];
+static bool g_sky_ok = false;
+
+// What the TAA draw gave us.
 static ComPtr<ID3D11Texture2D> g_target;
-static ComPtr<ID3D11ShaderResourceView> g_motion;
+static ComPtr<ID3D11ShaderResourceView> g_motion, g_depth;
 static DXGI_FORMAT g_target_view_format = DXGI_FORMAT_UNKNOWN;
 static bool g_pending = false;
 static ID3D11DeviceContext *g_pending_ctx = nullptr; // the context the TAA draw was on, immediate or deferred
 
+// "At composite" mode.
+static std::vector<void *> g_taa_targets;                   // the frames the TAA passes have written
+static std::unordered_map<void *, UINT> g_composite_slot;   // composite pixel shader -> slot it reads the frame at
+static bool g_composite_armed = false;
+static ID3D11DeviceContext *g_composite_ctx = nullptr;
+static UINT g_composite_cur_slot = 0;
+static unsigned g_composite_done_frame = 0;
+
 struct statistics
 {
-    unsigned draws_immediate = 0, draws_deferred = 0, taa_draws = 0, blurs = 0;
-    unsigned no_render_target = 0, no_motion = 0, not_2d = 0, t86_logged = 0;
+    unsigned draws_immediate = 0, draws_deferred = 0, taa_draws = 0, blurs = 0, composite_blurs = 0;
+    unsigned no_render_target = 0, no_motion = 0, not_2d = 0, t86_logged = 0, composite_logged = 0;
 };
 static statistics g_stats;
 
@@ -247,8 +274,15 @@ static void release_resources()
 {
     g_pending = false;
     g_pending_ctx = nullptr;
+    g_composite_armed = false;
+    g_composite_ctx = nullptr;
+    g_taa_targets.clear();
     g_target.Reset();
     g_motion.Reset();
+    g_depth.Reset();
+    for (ComPtr<ID3D11Buffer> &b : g_ccopy)
+        b.Reset();
+    g_sky_ok = false;
     g_src_srv.Reset();
     g_dst_uav.Reset();
     g_src.Reset();
@@ -262,6 +296,33 @@ static void release_resources()
     g_unsupported = false;
 }
 
+static bool ensure_copies(ID3D11Device *dev)
+{
+    if (g_dev.Get() != dev)
+    {
+        // Only a change of device drops what was captured; the first call just
+        // notes the device.
+        if (g_dev)
+            release_resources();
+        g_dev = dev;
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        if (g_ccopy[i])
+            continue;
+        D3D11_BUFFER_DESC bd = {};
+        bd.ByteWidth = COPY_BYTES[i];
+        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(dev->CreateBuffer(&bd, nullptr, g_ccopy[i].GetAddressOf())))
+        {
+            mb_log("could not create a constant buffer copy");
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc, DXGI_FORMAT view_format)
 {
     if (g_unsupported)
@@ -269,7 +330,10 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
 
     if (g_dev.Get() != dev)
     {
-        release_resources();
+        // Only a change of device drops what was captured; the first call just
+        // notes the device.
+        if (g_dev)
+            release_resources();
         g_dev = dev;
     }
 
@@ -311,7 +375,7 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
     if (desc.ArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1)
     {
         mb_log("the frame texture is an array, has mips or is multisampled (%u/%u/%u), not supported", desc.ArraySize,
-            desc.MipLevels, desc.SampleDesc.Count);
+               desc.MipLevels, desc.SampleDesc.Count);
         g_unsupported = true;
         return false;
     }
@@ -347,7 +411,8 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
         FAILED(dev->CreateShaderResourceView(g_src.Get(), &srv, g_src_srv.GetAddressOf())) ||
         FAILED(dev->CreateUnorderedAccessView(g_dst.Get(), &uav, g_dst_uav.GetAddressOf())))
     {
-        mb_log("could not create the working textures (%ux%u, format %u)", desc.Width, desc.Height, unsigned(desc.Format));
+        mb_log("could not create the working textures (%ux%u, format %u)", desc.Width, desc.Height,
+               unsigned(desc.Format));
         g_src_srv.Reset();
         g_dst_uav.Reset();
         g_src.Reset();
@@ -360,13 +425,61 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
     g_height = desc.Height;
     g_tex_format = desc.Format;
     g_view_format = view_format;
-    mb_log("working textures ready: %ux%u, texture format %u, view format %u", g_width, g_height, unsigned(g_tex_format),
-        unsigned(g_view_format));
+    mb_log("working textures ready: %ux%u, texture format %u, view format %u", g_width, g_height,
+           unsigned(g_tex_format), unsigned(g_view_format));
     return true;
 }
 
 //----------------------------------------------------------------------------
 // The TAA draw: note what it wrote and what it read.
+
+// Copies the constant buffers the sky's motion is worked out from. The copies
+// are recorded in the command stream at the TAA draw, so they hold what the
+// game had there at that moment.
+static void capture_constants(ID3D11DeviceContext *ctx)
+{
+    ComPtr<ID3D11Device> dev;
+    ctx->GetDevice(dev.GetAddressOf());
+    if (!ensure_copies(dev.Get()))
+    {
+        g_sky_ok = false;
+        return;
+    }
+    ComPtr<ID3D11DeviceContext1> ctx1;
+    if (FAILED(ctx->QueryInterface(IID_PPV_ARGS(ctx1.GetAddressOf()))))
+    {
+        if (g_sky_ok || g_stats.taa_draws == 1)
+            mb_log("no ID3D11DeviceContext1, the sky cannot be blurred");
+        g_sky_ok = false;
+        return;
+    }
+
+    bool ok = true;
+    for (int i = 0; i < 3 && ok; ++i)
+    {
+        ComPtr<ID3D11Buffer> buf;
+        UINT first = 0, num = 0;
+        ctx1->PSGetConstantBuffers1(COPY_SLOT[i], 1, buf.GetAddressOf(), &first, &num);
+        if (!buf)
+        {
+            ok = false;
+            break;
+        }
+        D3D11_BUFFER_DESC bd = {};
+        buf->GetDesc(&bd);
+        const UINT offset = first * 16;
+        if (offset + COPY_BYTES[i] > bd.ByteWidth)
+        {
+            ok = false;
+            break;
+        }
+        D3D11_BOX box = {offset, 0, 0, offset + COPY_BYTES[i], 1, 1};
+        ctx->CopySubresourceRegion(g_ccopy[i].Get(), 0, 0, 0, 0, buf.Get(), 0, &box);
+    }
+    if (ok != g_sky_ok && g_stats.taa_draws <= 3)
+        mb_log("constant buffers for the sky: %s", ok ? "copied" : "not available (the sky stays sharp)");
+    g_sky_ok = ok;
+}
 
 static void capture(ID3D11DeviceContext *ctx)
 {
@@ -393,6 +506,8 @@ static void capture(ID3D11DeviceContext *ctx)
         ++g_stats.no_motion;
         return;
     }
+    ComPtr<ID3D11ShaderResourceView> depth;
+    ctx->PSGetShaderResources(87, 1, depth.GetAddressOf());
 
     D3D11_RENDER_TARGET_VIEW_DESC rd = {};
     rtv->GetDesc(&rd);
@@ -401,10 +516,24 @@ static void capture(ID3D11DeviceContext *ctx)
 
     g_target = tex;
     g_motion = motion;
+    g_depth = depth;
     g_target_view_format = typed_format(rd.Format != DXGI_FORMAT_UNKNOWN ? rd.Format : td.Format);
-    g_pending = true;
-    g_pending_ctx = ctx;
     ++g_stats.taa_draws;
+
+    void *raw = tex.Get();
+    if (std::find(g_taa_targets.begin(), g_taa_targets.end(), raw) == g_taa_targets.end() && g_taa_targets.size() < 8)
+        g_taa_targets.push_back(raw);
+
+    if (g_settings.sky)
+        capture_constants(ctx);
+    else
+        g_sky_ok = false;
+
+    if (g_settings.mode == 0)
+    {
+        g_pending = true;
+        g_pending_ctx = ctx;
+    }
 
     if (g_stats.taa_draws <= 3)
     {
@@ -414,9 +543,10 @@ static void capture(ID3D11DeviceContext *ctx)
         D3D11_TEXTURE2D_DESC md = {};
         if (mres && SUCCEEDED(mres.As(&mtex)))
             mtex->GetDesc(&md);
-        mb_log("TAA draw #%u (%s context): frame %ux%u format %u (view %u), motion %ux%u format %u", g_stats.taa_draws,
-               ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "immediate" : "deferred", td.Width, td.Height,
-               unsigned(td.Format), unsigned(g_target_view_format), md.Width, md.Height, unsigned(md.Format));
+        mb_log("TAA draw #%u (%s context): frame %ux%u format %u (view %u), motion %ux%u format %u, depth %s",
+               g_stats.taa_draws, ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "immediate" : "deferred",
+               td.Width, td.Height, unsigned(td.Format), unsigned(g_target_view_format), md.Width, md.Height,
+               unsigned(md.Format), depth ? "bound" : "missing");
         if (g_probe_runs < 3)
         {
             ++g_probe_runs;
@@ -461,16 +591,35 @@ static void probe(ID3D11DeviceContext *ctx)
         }
         srvs[i]->Release();
     }
-    mb_log("  draw after TAA: pixel shader %p, writes the frame: %d, reads the frame at:%s", static_cast<void *>(ps.Get()),
-        writes_frame, slots[0] ? slots : " (nowhere)");
+    mb_log("  draw after TAA: pixel shader %p, writes the frame: %d, reads the frame at:%s",
+           static_cast<void *>(ps.Get()), writes_frame, slots[0] ? slots : " (nowhere)");
+}
+
+// Logs the first few draws that have something bound at t86, whatever shader
+// they use. If the TAA draws never match a known shader, this shows what the
+// real one looks like.
+static void probe_t86(ID3D11DeviceContext *ctx, bool known_taa)
+{
+    if (g_stats.t86_logged >= 12)
+        return;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ctx->PSGetShaderResources(86, 1, srv.GetAddressOf());
+    if (!srv)
+        return;
+    ++g_stats.t86_logged;
+    ComPtr<ID3D11PixelShader> ps;
+    ctx->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
+    mb_log("draw with t86 bound (%s context): pixel shader %p, known TAA shader: %d",
+           ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "immediate" : "deferred", static_cast<void *>(ps.Get()),
+           known_taa);
 }
 
 //----------------------------------------------------------------------------
 // The blur
 
-static void run_blur(ID3D11DeviceContext *ctx)
+static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FORMAT view_format)
 {
-    if (!g_target || !g_motion)
+    if (!tex || !g_motion)
         return;
     const bool debug = g_settings.debug;
     const float strength = g_settings.strength;
@@ -480,9 +629,14 @@ static void run_blur(ID3D11DeviceContext *ctx)
     ComPtr<ID3D11Device> dev;
     ctx->GetDevice(dev.GetAddressOf());
     D3D11_TEXTURE2D_DESC desc = {};
-    g_target->GetDesc(&desc);
-    if (!ensure_resources(dev.Get(), desc, g_target_view_format))
+    tex->GetDesc(&desc);
+    if (!ensure_resources(dev.Get(), desc, view_format) || !g_cs)
         return;
+    // ensure_resources can drop everything when the device changes.
+    if (!g_motion)
+        return;
+
+    const bool sky = g_settings.sky && g_sky_ok && g_depth && g_ccopy[0] && g_ccopy[1] && g_ccopy[2];
 
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[8] = {strength,
@@ -490,8 +644,8 @@ static void run_blur(ID3D11DeviceContext *ctx)
                                 float(g_settings.samples.load()),
                                 float(g_frame % 64),
                                 debug ? 1.0f : 0.0f,
-                                0.0f,
-                                0.0f,
+                                sky ? 1.0f : 0.0f,
+                                1.5f,
                                 0.0f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -507,68 +661,103 @@ static void run_blur(ID3D11DeviceContext *ctx)
     // back untouched.
     ComPtr<ID3D11ComputeShader> old_cs;
     ctx->CSGetShader(old_cs.GetAddressOf(), nullptr, nullptr);
-    ID3D11ShaderResourceView *old_srv[2] = {};
-    ctx->CSGetShaderResources(0, 2, old_srv);
+    ID3D11ShaderResourceView *old_srv[3] = {};
+    ctx->CSGetShaderResources(0, 3, old_srv);
     ID3D11UnorderedAccessView *old_uav = nullptr;
     ctx->CSGetUnorderedAccessViews(0, 1, &old_uav);
-    ID3D11Buffer *old_cb = nullptr;
-    ctx->CSGetConstantBuffers(0, 1, &old_cb);
+    ID3D11Buffer *old_cb[4] = {};
+    ctx->CSGetConstantBuffers(0, 4, old_cb);
     ID3D11SamplerState *old_smp = nullptr;
     ctx->CSGetSamplers(0, 1, &old_smp);
 
-    ctx->CopyResource(g_src.Get(), g_target.Get());
+    ctx->CopyResource(g_src.Get(), tex);
 
-    ID3D11ShaderResourceView *srvs[2] = {g_src_srv.Get(), g_motion.Get()};
+    ID3D11ShaderResourceView *srvs[3] = {g_src_srv.Get(), g_motion.Get(), sky ? g_depth.Get() : nullptr};
     ID3D11UnorderedAccessView *uav = g_dst_uav.Get();
-    ID3D11Buffer *cb = g_cb.Get();
+    ID3D11Buffer *cbs[4] = {g_cb.Get(), sky ? g_ccopy[0].Get() : nullptr, sky ? g_ccopy[1].Get() : nullptr,
+                            sky ? g_ccopy[2].Get() : nullptr};
     ID3D11SamplerState *smp = g_sampler.Get();
     const UINT keep = 0xFFFFFFFF;
     ctx->CSSetShader(g_cs.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 2, srvs);
+    ctx->CSSetShaderResources(0, 3, srvs);
     ctx->CSSetUnorderedAccessViews(0, 1, &uav, &keep);
-    ctx->CSSetConstantBuffers(0, 1, &cb);
+    ctx->CSSetConstantBuffers(0, 4, cbs);
     ctx->CSSetSamplers(0, 1, &smp);
     ctx->Dispatch((desc.Width + 7) / 8, (desc.Height + 7) / 8, 1);
 
     ctx->CSSetShader(old_cs.Get(), nullptr, 0);
-    ctx->CSSetShaderResources(0, 2, old_srv);
+    ctx->CSSetShaderResources(0, 3, old_srv);
     ctx->CSSetUnorderedAccessViews(0, 1, &old_uav, &keep);
-    ctx->CSSetConstantBuffers(0, 1, &old_cb);
+    ctx->CSSetConstantBuffers(0, 4, old_cb);
     ctx->CSSetSamplers(0, 1, &old_smp);
     for (ID3D11ShaderResourceView *s : old_srv)
         if (s)
             s->Release();
     if (old_uav)
         old_uav->Release();
-    if (old_cb)
-        old_cb->Release();
+    for (ID3D11Buffer *b : old_cb)
+        if (b)
+            b->Release();
     if (old_smp)
         old_smp->Release();
 
-    ctx->CopyResource(g_target.Get(), g_dst.Get());
+    ctx->CopyResource(tex, g_dst.Get());
 
     if (++g_stats.blurs == 1)
-        mb_log("first blur ran (strength %d%%, limit %d%%)", int(std::lround(strength * 100.0f)),
-            int(std::lround(g_settings.limit * 100.0f)));
+        mb_log("first blur ran (strength %d%%, limit %d%%, sky %s)", int(std::lround(strength * 100.0f)),
+               int(std::lround(g_settings.limit * 100.0f)), sky ? "on" : "off");
 }
 
 //----------------------------------------------------------------------------
-// Events
+// "At composite": find the draw that reads the TAA frame.
 
-// Logs the first few draws that have something bound at t86, whatever shader
-// they use. If the TAA draws never match a known shader, this shows what the
-// real one looks like.
-static void probe_t86(ID3D11DeviceContext *ctx, bool known_taa)
+// Early handler, before the DLSS mod's. Learns which pixel shaders read the
+// frame the TAA pass wrote and arms the blur for the late handler.
+static void find_composite(ID3D11DeviceContext *ctx, ID3D11PixelShader *ps)
 {
-    if (g_stats.t86_logged >= 24)
+    if (g_taa_targets.empty() || g_composite_done_frame == g_frame)
         return;
-    ComPtr<ID3D11ShaderResourceView> srv;
-    ctx->PSGetShaderResources(86, 1, srv.GetAddressOf());
-    if (!srv)
+
+    auto known = g_composite_slot.find(ps);
+    if (known != g_composite_slot.end())
+    {
+        g_composite_armed = true;
+        g_composite_ctx = ctx;
+        g_composite_cur_slot = known->second;
         return;
-    ++g_stats.t86_logged;
-    ComPtr<ID3D11PixelShader> ps;
-    ctx->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
+    }
+
+    // Learning: only for a while, only a few shaders.
+    if (g_frame < 90 || g_frame > 900 || g_composite_slot.size() >= 4)
+        return;
+
+    ID3D11ShaderResourceView *srvs[128] = {};
+    ctx->PSGetShaderResources(0, 128, srvs);
+    int found_slot = -1;
+    for (UINT i = 0; i < 128; ++i)
+    {
+        if (!srvs[i])
+            continue;
+        if (found_slot < 0)
+        {
+            ComPtr<ID3D11Resource> r;
+            srvs[i]->GetResource(r.GetAddressOf());
+            if (std::find(g_taa_targets.begin(), g_taa_targets.end(), static_cast<void *>(r.Get())) !=
+                g_taa_targets.end())
+                found_slot = int(i);
+        }
+        srvs[i]->Release();
+    }
+    if (found_slot < 0)
+        return;
+
+    // The frame is also read by TAA passes themselves (history); not those.
+    {
+        std::shared_lock<std::shared_mutex> lock(g_taa_mutex);
+        if (g_taa_ps.count(ps))
+            return;
+    }
+
     ComPtr<ID3D11RenderTargetView> rtv;
     ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
     unsigned w = 0, h = 0, f = 0;
@@ -586,17 +775,30 @@ static void probe_t86(ID3D11DeviceContext *ctx, bool known_taa)
             f = unsigned(d.Format);
         }
     }
-    mb_log("draw with t86 bound (%s context): pixel shader %p, known TAA shader: %d, render target 0: %ux%u format %u",
-           ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "immediate" : "deferred", static_cast<void *>(ps.Get()),
-           known_taa, w, h, f);
+    g_composite_slot[ps] = UINT(found_slot);
+    mb_log("composite candidate: pixel shader %p reads the TAA frame at t%d, writes %ux%u format %u",
+           static_cast<void *>(ps), found_slot, w, h, f);
+    g_composite_armed = true;
+    g_composite_ctx = ctx;
+    g_composite_cur_slot = UINT(found_slot);
 }
 
+//----------------------------------------------------------------------------
+// Events
+
+static bool d3d11_context(command_list *cmd, ID3D11DeviceContext **out)
+{
+    if (cmd->get_device()->get_api() != device_api::d3d11)
+        return false;
+    *out = reinterpret_cast<ID3D11DeviceContext *>(cmd->get_native());
+    return *out != nullptr;
+}
+
+// Runs before the DLSS mod's handlers.
 static void process(command_list *cmd)
 {
-    if (!g_settings.enabled || cmd->get_device()->get_api() != device_api::d3d11)
-        return;
-    ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(cmd->get_native());
-    if (!ctx)
+    ID3D11DeviceContext *ctx = nullptr;
+    if (!g_settings.enabled || !d3d11_context(cmd, &ctx))
         return;
 
     std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -605,13 +807,13 @@ static void process(command_list *cmd)
     else
         ++g_stats.draws_deferred;
 
-    // The draw after a TAA draw on the same context: the frame is finished
-    // and untouched.
+    // "After TAA": the draw after a TAA draw on the same context. The frame is
+    // finished and untouched.
     if (g_pending && g_pending_ctx == ctx)
     {
         g_pending = false;
         g_pending_ctx = nullptr;
-        run_blur(ctx);
+        blur_texture(ctx, g_target.Get(), g_target_view_format);
         if (g_probe_left > 0)
             probe(ctx);
     }
@@ -625,7 +827,72 @@ static void process(command_list *cmd)
     const bool taa = ps && is_taa_ps(ps.Get());
     if (taa)
         capture(ctx);
+    else if (ps && g_settings.mode == 1)
+        find_composite(ctx, ps.Get());
     probe_t86(ctx, taa);
+}
+
+// Runs after the DLSS mod's handlers: whatever the composite reads now is what
+// the screen will show.
+static void process_late(command_list *cmd)
+{
+    ID3D11DeviceContext *ctx = nullptr;
+    if (!g_settings.enabled || g_settings.mode != 1 || !d3d11_context(cmd, &ctx))
+        return;
+
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (!g_composite_armed || g_composite_ctx != ctx)
+        return;
+    g_composite_armed = false;
+    g_composite_ctx = nullptr;
+
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ctx->PSGetShaderResources(g_composite_cur_slot, 1, srv.GetAddressOf());
+    if (!srv)
+        return;
+    ComPtr<ID3D11Resource> res;
+    srv->GetResource(res.GetAddressOf());
+    ComPtr<ID3D11Texture2D> tex;
+    if (!res || FAILED(res.As(&tex)))
+        return;
+    D3D11_TEXTURE2D_DESC td = {};
+    tex->GetDesc(&td);
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+    srv->GetDesc(&sd);
+
+    g_composite_done_frame = g_frame;
+    blur_texture(ctx, tex.Get(), typed_format(sd.Format != DXGI_FORMAT_UNKNOWN ? sd.Format : td.Format));
+    if (++g_stats.composite_blurs && g_stats.composite_logged < 3)
+    {
+        ++g_stats.composite_logged;
+        D3D11_TEXTURE2D_DESC gd = {};
+        if (g_target)
+            g_target->GetDesc(&gd);
+        mb_log("composite blur #%u: texture %ux%u format %u, TAA frame was %ux%u, same texture: %d",
+               g_stats.composite_blurs, td.Width, td.Height, unsigned(td.Format), gd.Width, gd.Height,
+               tex.Get() == g_target.Get());
+    }
+}
+
+// A deferred context can end right after its TAA draw, with no later draw to
+// trigger the blur. Do it as the list closes.
+static void on_close_command_list(command_list *cmd)
+{
+    ID3D11DeviceContext *ctx = nullptr;
+    if (!g_settings.enabled || !d3d11_context(cmd, &ctx))
+        return;
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (g_pending && g_pending_ctx == ctx)
+    {
+        g_pending = false;
+        g_pending_ctx = nullptr;
+        blur_texture(ctx, g_target.Get(), g_target_view_format);
+    }
+    if (g_composite_armed && g_composite_ctx == ctx)
+    {
+        g_composite_armed = false;
+        g_composite_ctx = nullptr;
+    }
 }
 
 static bool on_draw(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t)
@@ -652,10 +919,32 @@ static bool on_dispatch(command_list *cmd, uint32_t, uint32_t, uint32_t)
     return false;
 }
 
+static bool on_draw_late(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t)
+{
+    process_late(cmd);
+    return false;
+}
+
+static bool on_draw_indexed_late(command_list *cmd, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
+{
+    process_late(cmd);
+    return false;
+}
+
 static void on_init_device(device *dev)
 {
     if (dev->get_api() == device_api::d3d11)
         mb_log("Direct3D 11 device %p created", reinterpret_cast<void *>(dev->get_native()));
+
+    // Every add-on has registered its events by now. Handlers registered from
+    // here on run after the DLSS mod's, which is what "At composite" needs.
+    static std::atomic<bool> late_registered{false};
+    if (!late_registered.exchange(true))
+    {
+        reshade::register_event<reshade::addon_event::draw>(on_draw_late);
+        reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed_late);
+        mb_log("late handlers registered");
+    }
 }
 
 static void on_destroy_device(device *dev)
@@ -673,9 +962,10 @@ static void on_destroy_device(device *dev)
 static void on_init_effect_runtime(effect_runtime *)
 {
     load_settings();
-    mb_log("settings: %s, motion blur %d%%, longest blur %d%%, %d samples, debug %d",
-        g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
-        int(std::lround(g_settings.limit * 100.0f)), g_settings.samples.load(), g_settings.debug ? 1 : 0);
+    mb_log("settings: %s, motion blur %d%%, longest blur %d%%, %d samples, sky %d, mode %d, debug %d",
+           g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
+           int(std::lround(g_settings.limit * 100.0f)), g_settings.samples.load(), g_settings.sky ? 1 : 0,
+           g_settings.mode.load(), g_settings.debug ? 1 : 0);
 }
 
 static void on_present(effect_runtime *)
@@ -684,10 +974,14 @@ static void on_present(effect_runtime *)
     ++g_frame;
     g_pending = false; // nothing carries over from one frame to the next
     g_pending_ctx = nullptr;
+    g_composite_armed = false;
+    g_composite_ctx = nullptr;
     if (g_frame == 300 || g_frame == 1800 || g_frame % 7200 == 0)
-        mb_log("frame %u: %u TAA shaders known, draws seen: %u immediate, %u deferred; TAA draws %u, blurs %u; "
+        mb_log("frame %u: %u TAA shaders known, draws seen: %u immediate, %u deferred; TAA draws %u, blurs %u "
+               "(at composite %u), sky constants %s, composite shaders %u; "
                "TAA draw skipped: no render target %u, no motion texture %u, not a 2D texture %u",
-               g_frame, g_taa_found, g_stats.draws_immediate, g_stats.draws_deferred, g_stats.taa_draws, g_stats.blurs,
+               g_frame, g_taa_found, g_stats.draws_immediate, g_stats.draws_deferred, g_stats.taa_draws,
+               g_stats.blurs, g_stats.composite_blurs, g_sky_ok ? "ok" : "missing", unsigned(g_composite_slot.size()),
                g_stats.no_render_target, g_stats.no_motion, g_stats.not_2d);
 }
 
@@ -730,6 +1024,27 @@ static void draw_window(effect_runtime *)
         reshade::set_config_value(nullptr, SECTION, "Samples", samples);
     }
 
+    bool sky = g_settings.sky;
+    if (ImGui::Checkbox("Blur the sky", &sky))
+    {
+        g_settings.sky = sky;
+        reshade::set_config_value(nullptr, SECTION, "SkyBlur", sky ? 1 : 0);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("The sky has no motion vectors of its own, so its motion is worked out from the camera, "
+                          "the way the game's TAA does it.");
+
+    int mode = g_settings.mode;
+    if (ImGui::Combo("Blur point", &mode, "After TAA\0At composite\0"))
+    {
+        g_settings.mode = mode;
+        reshade::set_config_value(nullptr, SECTION, "Mode", mode);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("After TAA: right after the game's TAA pass. "
+                          "At composite: on the texture the final composite reads, which is the one to use "
+                          "when the DLSS mod upscales.");
+
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion vectors (debug)", &debug))
     {
@@ -738,9 +1053,10 @@ static void draw_window(effect_runtime *)
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Replaces the image with the decoded motion: red and green where things move, "
-                          "blue where the game wrote nothing.");
+                          "dark blue for the sky, bright blue where the game wrote nothing.");
 
-    ImGui::TextDisabled("%u TAA draws, %u blurs", g_stats.taa_draws, g_stats.blurs);
+    ImGui::TextDisabled("%u TAA draws, %u blurs, sky constants %s", g_stats.taa_draws, g_stats.blurs,
+                        g_sky_ok ? "ok" : "missing");
 }
 
 //----------------------------------------------------------------------------
@@ -753,7 +1069,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v2 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v3 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
@@ -762,6 +1078,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
         reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(on_draw_indirect);
         reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
+        reshade::register_event<reshade::addon_event::close_command_list>(on_close_command_list);
         reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
         reshade::register_event<reshade::addon_event::reshade_present>(on_present);
         reshade::register_overlay("Motion Blur", draw_window);

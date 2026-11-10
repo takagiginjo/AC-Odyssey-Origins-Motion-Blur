@@ -1,7 +1,7 @@
 // Motion blur for Assassin's Creed Origins / Odyssey (Direct3D 11).
 //
-// Runs on the finished frame (the game's TAA output, DLSS already delivered)
-// before the HUD is drawn. Each pixel is averaged along its own motion vector.
+// Runs on the finished frame, before the HUD is drawn. Each pixel is averaged
+// along its own motion vector.
 //
 // The motion vectors are the game's own, decoded exactly as the game's TAA
 // shader does it (TemporalAA_Motion, t86): the three 8-bit channels hold a
@@ -9,24 +9,49 @@
 //     X = R << 4 | G >> 4          Y = (G & 15) << 8 | B
 // each mapped to -1..1 and then curved: motion = 0.2 * sign(v) * v^4.
 // The result is in UV units. The previous position is uv - motion.
+//
+// The sky has no valid vectors in that texture. The game's TAA shader works
+// out the sky's motion from the camera instead: the point on the far plane is
+// taken to world space and projected with last frame's camera. sky_motion()
+// below is that code, line for line, fed with copies of the three constant
+// buffers the TAA shader reads (b1 = PassParams, b2 = InstanceParams,
+// b3 = TemporalAA).
 
 cbuffer constants : register(b0)
 {
-    float strength;   // shutter: the part of a frame's motion that is blurred, 0 to 1
-    float max_length; // longest blur, as a fraction of the screen height
-    float samples;    // taps along the blur
-    float frame;      // changes every frame, moves the noise
-    float debug;      // 1 = show the motion vectors instead of the image
-    float3 padding;
+    float strength;      // shutter: the part of a frame's motion that is blurred, 0 to 1
+    float max_length;    // longest blur, as a fraction of the screen height
+    float samples;       // taps along the blur
+    float frame;         // changes every frame, moves the noise
+    float debug;         // 1 = show the motion vectors instead of the image
+    float sky_enabled;   // 1 = blur the sky too
+    float sky_deadzone;  // sky motion below this many pixels is camera jitter, not motion
+    float padding;
+};
+
+cbuffer pass_params : register(b1)
+{
+    float4 cb2[72];
+};
+
+cbuffer instance_params : register(b2)
+{
+    float4 cb4[16];
+};
+
+cbuffer taa_params : register(b3)
+{
+    float4 cb6[8];
 };
 
 Texture2D<float4> source : register(t0);
 Texture2D<float4> motion : register(t1);
+Texture2D<float4> depth_tex : register(t2);
 SamplerState linear_clamp : register(s0);
 RWTexture2D<float4> target : register(u0);
 
 // Returns false where the texture holds nothing (all zero bits), which is
-// what a cleared pixel looks like, for example sky the game never wrote.
+// what a cleared pixel looks like.
 bool decode_motion(int2 p, out float2 m)
 {
     uint3 q = uint3(round(motion.Load(int3(p, 0)).rgb * 255.0));
@@ -36,6 +61,49 @@ bool decode_motion(int2 p, out float2 m)
     float2 v2 = v * v;
     m = 0.2 * sign(v) * v2 * v2;
     return any(q != 0u);
+}
+
+// The game's sky test and sky reprojection. Returns false for anything that
+// is not sky, where the motion texture is the one to trust.
+bool sky_motion(float2 uv, out float2 m)
+{
+    m = float2(0.0, 0.0);
+
+    // The nearest depth in the 3x3 around the pixel, as the TAA shader takes it.
+    uint dw, dh;
+    depth_tex.GetDimensions(dw, dh);
+    int2 dmax = int2(int(dw) - 1, int(dh) - 1);
+    int2 dp = clamp(int2(uv * float2(dw, dh)), int2(0, 0), dmax);
+    float nearest = 1.0e30;
+    [unroll]
+    for (int y = -1; y <= 1; ++y)
+    {
+        [unroll]
+        for (int x = -1; x <= 1; ++x)
+        {
+            int2 q = clamp(dp + int2(x, y), int2(0, 0), dmax);
+            nearest = min(nearest, depth_tex.Load(int3(q, 0)).x);
+        }
+    }
+    float threshold = (cb6[7].x - cb6[7].y) / (cb6[7].z - cb6[7].w);
+    if (!(nearest >= threshold))
+        return false;
+
+    // Far-plane point of this pixel -> view space -> world space.
+    float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, cb2[53].y, 1.0);
+    float4 h = float4(dot(clip, cb2[68]), dot(clip, cb2[69]), dot(clip, cb2[70]), dot(clip, cb2[71]));
+    if (abs(h.w) < 1.0e-6)
+        return false;
+    float4 view = float4(h.xyz / h.w, 1.0);
+    float4 world = float4(dot(view, cb2[5]), dot(view, cb2[6]), dot(view, cb2[7]), 1.0);
+
+    // Last frame's camera.
+    float4 prev = float4(dot(world, cb4[12]), dot(world, cb4[13]), 0.0, dot(world, cb4[15]));
+    if (prev.w < 1.0e-6)
+        return false;
+    float2 prev_uv = (prev.xy / prev.w) * float2(0.5, -0.5) + 0.5;
+    m = uv - prev_uv;
+    return true;
 }
 
 // Interleaved gradient noise: spreads the taps so a few of them don't band.
@@ -61,19 +129,41 @@ void main(uint3 id : SV_DispatchThreadID)
 
     float2 m;
     bool valid = decode_motion(mp, m);
+    bool is_sky = false;
+    if (sky_enabled > 0.5)
+    {
+        float2 sm;
+        if (sky_motion(uv, sm))
+        {
+            m = sm;
+            valid = true;
+            is_sky = true;
+        }
+    }
     float4 here = source[id.xy];
 
     if (debug > 0.5)
     {
         // Red and green: how far the pixel moved sideways and up or down.
-        // Blue: nothing written there.
-        target[id.xy] = float4(saturate(abs(m) * 20.0), valid ? 0.0 : 0.6, 1.0);
+        // Dark blue: sky. Bright blue: nothing written there.
+        target[id.xy] = float4(saturate(abs(m) * 20.0), is_sky ? 0.3 : (valid ? 0.0 : 0.6), 1.0);
         return;
     }
 
     float2 v = valid ? m * strength : float2(0.0, 0.0);
     float aspect = float(width) / float(height);
     float len = length(v * float2(aspect, 1.0));
+
+    // The camera's own jitter moves the sky a fraction of a pixel even when
+    // nothing moves. Ignore that much.
+    if (is_sky)
+    {
+        float px = len * float(height);
+        float keep = max(px - sky_deadzone, 0.0) / max(px, 1.0e-5);
+        v *= keep;
+        len *= keep;
+    }
+
     float limit = len > max_length ? max_length / len : 1.0;
     v *= limit;
     len *= limit;
