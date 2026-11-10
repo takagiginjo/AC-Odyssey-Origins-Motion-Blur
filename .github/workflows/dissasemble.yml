@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'cso/**'
+      - '**/*.cso'
 
 jobs:
   disassemble:
@@ -23,11 +23,12 @@ jobs:
           if (-not $fxc) { throw "fxc.exe not found" }
           "path=$($fxc.FullName)" >> $env:GITHUB_OUTPUT
 
-      - name: Disassemble every .cso in the cso folder
+      - name: Disassemble every .cso found anywhere in the repo
         run: |
           New-Item -ItemType Directory -Force -Path asm | Out-Null
-          $files = Get-ChildItem cso -Filter *.cso
-          if (-not $files) { throw "No .cso files found in the cso folder" }
+          $files = Get-ChildItem -Recurse -File -Filter *.cso
+          if (-not $files) { throw "No .cso files found in the repo. Upload them to the repo first, then run this again." }
+          $files | ForEach-Object { "Found: " + $_.FullName }
           foreach ($f in $files) {
             & "${{ steps.fxc.outputs.path }}" /nologo /dumpbin /Fc ("asm/" + $f.BaseName + ".asm") $f.FullName
           }
