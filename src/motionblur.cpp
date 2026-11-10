@@ -35,7 +35,9 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <unordered_set>
 
 using Microsoft::WRL::ComPtr;
 using namespace reshade::api;
@@ -118,35 +120,29 @@ static void open_log(HMODULE module)
 //----------------------------------------------------------------------------
 // The TAA pixel shaders, found when the game creates them.
 
-static constexpr int MAX_TAA = 16;
-static std::atomic<void *> g_taa_ps[MAX_TAA];
+// The game has dozens of TAA variants, one per quality setting and feature
+// mix, so the set has no fixed size.
+static std::unordered_set<void *> g_taa_ps;
+static std::shared_mutex g_taa_mutex;
+static unsigned g_taa_found = 0;
 
 static bool is_taa_ps(void *ps)
 {
-    for (int i = 0; i < MAX_TAA; ++i)
-        if (g_taa_ps[i].load(std::memory_order_relaxed) == ps)
-            return true;
-    return false;
+    std::shared_lock<std::shared_mutex> lock(g_taa_mutex);
+    return g_taa_ps.count(ps) != 0;
 }
 
 static void add_taa_ps(void *ps)
 {
-    for (int i = 0; i < MAX_TAA; ++i)
-    {
-        void *expected = nullptr;
-        if (g_taa_ps[i].compare_exchange_strong(expected, ps))
-            return;
-    }
-    mb_log("more TAA shaders than expected, ignoring one");
+    std::unique_lock<std::shared_mutex> lock(g_taa_mutex);
+    g_taa_ps.insert(ps);
+    ++g_taa_found;
 }
 
 static void remove_taa_ps(void *ps)
 {
-    for (int i = 0; i < MAX_TAA; ++i)
-    {
-        void *expected = ps;
-        g_taa_ps[i].compare_exchange_strong(expected, nullptr);
-    }
+    std::unique_lock<std::shared_mutex> lock(g_taa_mutex);
+    g_taa_ps.erase(ps);
 }
 
 static bool contains(const void *data, size_t size, const char *needle)
@@ -175,10 +171,13 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
         const bool motion = contains(desc->code, desc->code_size, "TemporalAA_Motion");
         const bool color = contains(desc->code, desc->code_size, "TemporalAA_Color");
         const bool depth = contains(desc->code, desc->code_size, "TemporalAA_Depth");
-        mb_log("pixel shader %p mentions TemporalAA: motion=%d color=%d depth=%d%s", reinterpret_cast<void *>(pipe.handle),
-            motion, color, depth, motion ? " -> used" : " -> ignored (no motion vectors)");
         if (motion)
+        {
+            if (g_taa_found < 6)
+                mb_log("TAA pixel shader %p: motion=%d color=%d depth=%d", reinterpret_cast<void *>(pipe.handle),
+                       motion, color, depth);
             add_taa_ps(reinterpret_cast<void *>(pipe.handle));
+        }
     }
 }
 
@@ -190,7 +189,7 @@ static void on_destroy_pipeline(device *, pipeline pipe)
 //----------------------------------------------------------------------------
 // Direct3D 11 objects
 
-static bool g_d3d11 = false;
+static std::mutex g_state_mutex; // the add-on's own state; draws can come from several threads
 static ComPtr<ID3D11Device> g_dev;
 static ComPtr<ID3D11ComputeShader> g_cs;
 static ComPtr<ID3D11Buffer> g_cb;
@@ -207,8 +206,16 @@ static ComPtr<ID3D11Texture2D> g_target;
 static ComPtr<ID3D11ShaderResourceView> g_motion;
 static DXGI_FORMAT g_target_view_format = DXGI_FORMAT_UNKNOWN;
 static bool g_pending = false;
+static ID3D11DeviceContext *g_pending_ctx = nullptr; // the context the TAA draw was on, immediate or deferred
 
-static unsigned g_frame = 0, g_taa_draws = 0, g_blurs = 0;
+struct statistics
+{
+    unsigned draws_immediate = 0, draws_deferred = 0, taa_draws = 0, blurs = 0;
+    unsigned no_render_target = 0, no_motion = 0, not_2d = 0, t86_logged = 0;
+};
+static statistics g_stats;
+
+static unsigned g_frame = 0;
 static int g_probe_left = 0, g_probe_runs = 0;
 
 static DXGI_FORMAT strip_srgb(DXGI_FORMAT f)
@@ -239,6 +246,7 @@ static DXGI_FORMAT typed_format(DXGI_FORMAT f)
 static void release_resources()
 {
     g_pending = false;
+    g_pending_ctx = nullptr;
     g_target.Reset();
     g_motion.Reset();
     g_src_srv.Reset();
@@ -275,8 +283,9 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
         }
         D3D11_BUFFER_DESC bd = {};
         bd.ByteWidth = 32;
-        bd.Usage = D3D11_USAGE_DEFAULT;
+        bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         D3D11_SAMPLER_DESC sd = {};
         sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -364,17 +373,26 @@ static void capture(ID3D11DeviceContext *ctx)
     ComPtr<ID3D11RenderTargetView> rtv;
     ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
     if (!rtv)
+    {
+        ++g_stats.no_render_target;
         return;
+    }
     ComPtr<ID3D11Resource> res;
     rtv->GetResource(res.GetAddressOf());
     ComPtr<ID3D11Texture2D> tex;
     if (!res || FAILED(res.As(&tex)))
+    {
+        ++g_stats.not_2d;
         return;
+    }
 
     ComPtr<ID3D11ShaderResourceView> motion;
     ctx->PSGetShaderResources(86, 1, motion.GetAddressOf());
     if (!motion)
+    {
+        ++g_stats.no_motion;
         return;
+    }
 
     D3D11_RENDER_TARGET_VIEW_DESC rd = {};
     rtv->GetDesc(&rd);
@@ -385,9 +403,10 @@ static void capture(ID3D11DeviceContext *ctx)
     g_motion = motion;
     g_target_view_format = typed_format(rd.Format != DXGI_FORMAT_UNKNOWN ? rd.Format : td.Format);
     g_pending = true;
-    ++g_taa_draws;
+    g_pending_ctx = ctx;
+    ++g_stats.taa_draws;
 
-    if (g_taa_draws <= 3)
+    if (g_stats.taa_draws <= 3)
     {
         ComPtr<ID3D11Resource> mres;
         motion->GetResource(mres.GetAddressOf());
@@ -395,8 +414,9 @@ static void capture(ID3D11DeviceContext *ctx)
         D3D11_TEXTURE2D_DESC md = {};
         if (mres && SUCCEEDED(mres.As(&mtex)))
             mtex->GetDesc(&md);
-        mb_log("TAA draw #%u: frame %ux%u format %u (view %u), motion %ux%u format %u", g_taa_draws, td.Width, td.Height,
-            unsigned(td.Format), unsigned(g_target_view_format), md.Width, md.Height, unsigned(md.Format));
+        mb_log("TAA draw #%u (%s context): frame %ux%u format %u (view %u), motion %ux%u format %u", g_stats.taa_draws,
+               ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "immediate" : "deferred", td.Width, td.Height,
+               unsigned(td.Format), unsigned(g_target_view_format), md.Width, md.Height, unsigned(md.Format));
         if (g_probe_runs < 3)
         {
             ++g_probe_runs;
@@ -464,6 +484,25 @@ static void run_blur(ID3D11DeviceContext *ctx)
     if (!ensure_resources(dev.Get(), desc, g_target_view_format))
         return;
 
+    // Constants first, so that nothing is saved before a failure could leave.
+    const float constants[8] = {strength,
+                                g_settings.limit.load(),
+                                float(g_settings.samples.load()),
+                                float(g_frame % 64),
+                                debug ? 1.0f : 0.0f,
+                                0.0f,
+                                0.0f,
+                                0.0f};
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
+    {
+        if (g_stats.blurs == 0)
+            mb_log("could not update the constant buffer");
+        return;
+    }
+    memcpy(mapped.pData, constants, sizeof(constants));
+    ctx->Unmap(g_cb.Get(), 0);
+
     // Save what the compute stage has bound; the game's own state must come
     // back untouched.
     ComPtr<ID3D11ComputeShader> old_cs;
@@ -478,16 +517,6 @@ static void run_blur(ID3D11DeviceContext *ctx)
     ctx->CSGetSamplers(0, 1, &old_smp);
 
     ctx->CopyResource(g_src.Get(), g_target.Get());
-
-    const float constants[8] = {strength,
-                                g_settings.limit.load(),
-                                float(g_settings.samples.load()),
-                                float(g_frame % 64),
-                                debug ? 1.0f : 0.0f,
-                                0.0f,
-                                0.0f,
-                                0.0f};
-    ctx->UpdateSubresource(g_cb.Get(), 0, nullptr, constants, 0, 0);
 
     ID3D11ShaderResourceView *srvs[2] = {g_src_srv.Get(), g_motion.Get()};
     ID3D11UnorderedAccessView *uav = g_dst_uav.Get();
@@ -518,7 +547,7 @@ static void run_blur(ID3D11DeviceContext *ctx)
 
     ctx->CopyResource(g_target.Get(), g_dst.Get());
 
-    if (++g_blurs == 1)
+    if (++g_stats.blurs == 1)
         mb_log("first blur ran (strength %d%%, limit %d%%)", int(std::lround(strength * 100.0f)),
             int(std::lround(g_settings.limit * 100.0f)));
 }
@@ -526,18 +555,62 @@ static void run_blur(ID3D11DeviceContext *ctx)
 //----------------------------------------------------------------------------
 // Events
 
+// Logs the first few draws that have something bound at t86, whatever shader
+// they use. If the TAA draws never match a known shader, this shows what the
+// real one looks like.
+static void probe_t86(ID3D11DeviceContext *ctx, bool known_taa)
+{
+    if (g_stats.t86_logged >= 24)
+        return;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    ctx->PSGetShaderResources(86, 1, srv.GetAddressOf());
+    if (!srv)
+        return;
+    ++g_stats.t86_logged;
+    ComPtr<ID3D11PixelShader> ps;
+    ctx->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
+    unsigned w = 0, h = 0, f = 0;
+    if (rtv)
+    {
+        ComPtr<ID3D11Resource> r;
+        rtv->GetResource(r.GetAddressOf());
+        ComPtr<ID3D11Texture2D> t;
+        if (r && SUCCEEDED(r.As(&t)))
+        {
+            D3D11_TEXTURE2D_DESC d = {};
+            t->GetDesc(&d);
+            w = d.Width;
+            h = d.Height;
+            f = unsigned(d.Format);
+        }
+    }
+    mb_log("draw with t86 bound (%s context): pixel shader %p, known TAA shader: %d, render target 0: %ux%u format %u",
+           ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "immediate" : "deferred", static_cast<void *>(ps.Get()),
+           known_taa, w, h, f);
+}
+
 static void process(command_list *cmd)
 {
-    if (!g_d3d11 || !g_settings.enabled)
+    if (!g_settings.enabled || cmd->get_device()->get_api() != device_api::d3d11)
         return;
     ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(cmd->get_native());
-    if (!ctx || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+    if (!ctx)
         return;
 
-    // The draw after a TAA draw: the frame is finished and untouched.
-    if (g_pending)
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (ctx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+        ++g_stats.draws_immediate;
+    else
+        ++g_stats.draws_deferred;
+
+    // The draw after a TAA draw on the same context: the frame is finished
+    // and untouched.
+    if (g_pending && g_pending_ctx == ctx)
     {
         g_pending = false;
+        g_pending_ctx = nullptr;
         run_blur(ctx);
         if (g_probe_left > 0)
             probe(ctx);
@@ -549,8 +622,10 @@ static void process(command_list *cmd)
 
     ComPtr<ID3D11PixelShader> ps;
     ctx->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
-    if (ps && is_taa_ps(ps.Get()))
+    const bool taa = ps && is_taa_ps(ps.Get());
+    if (taa)
         capture(ctx);
+    probe_t86(ctx, taa);
 }
 
 static bool on_draw(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t)
@@ -580,22 +655,18 @@ static bool on_dispatch(command_list *cmd, uint32_t, uint32_t, uint32_t)
 static void on_init_device(device *dev)
 {
     if (dev->get_api() == device_api::d3d11)
-    {
-        g_d3d11 = true;
-        mb_log("Direct3D 11 device found");
-    }
-    else
-    {
-        mb_log("device is not Direct3D 11, this add-on does nothing");
-    }
+        mb_log("Direct3D 11 device %p created", reinterpret_cast<void *>(dev->get_native()));
 }
 
 static void on_destroy_device(device *dev)
 {
-    if (dev->get_api() == device_api::d3d11)
+    // Other Direct3D 11 devices come and go (the DLSS mod and the driver make
+    // their own). Only our own resources, made on one device, go with it.
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    if (dev->get_api() == device_api::d3d11 && g_dev && reinterpret_cast<void *>(dev->get_native()) == g_dev.Get())
     {
+        mb_log("the device our resources were made on was destroyed");
         release_resources();
-        g_d3d11 = false;
     }
 }
 
@@ -609,18 +680,15 @@ static void on_init_effect_runtime(effect_runtime *)
 
 static void on_present(effect_runtime *)
 {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
     ++g_frame;
     g_pending = false; // nothing carries over from one frame to the next
-    if (g_frame == 600)
-    {
-        bool any = false;
-        for (int i = 0; i < MAX_TAA; ++i)
-            any |= g_taa_ps[i].load() != nullptr;
-        if (!any)
-            mb_log("600 frames and no TAA shader with motion vectors was seen. Is the game's anti-aliasing on?");
-    }
-    if (g_frame % 1800 == 0)
-        mb_log("frame %u: %u TAA draws, %u blurs", g_frame, g_taa_draws, g_blurs);
+    g_pending_ctx = nullptr;
+    if (g_frame == 300 || g_frame == 1800 || g_frame % 7200 == 0)
+        mb_log("frame %u: %u TAA shaders known, draws seen: %u immediate, %u deferred; TAA draws %u, blurs %u; "
+               "TAA draw skipped: no render target %u, no motion texture %u, not a 2D texture %u",
+               g_frame, g_taa_found, g_stats.draws_immediate, g_stats.draws_deferred, g_stats.taa_draws, g_stats.blurs,
+               g_stats.no_render_target, g_stats.no_motion, g_stats.not_2d);
 }
 
 //----------------------------------------------------------------------------
@@ -672,7 +740,7 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("Replaces the image with the decoded motion: red and green where things move, "
                           "blue where the game wrote nothing.");
 
-    ImGui::TextDisabled("%u TAA draws, %u blurs", g_taa_draws, g_blurs);
+    ImGui::TextDisabled("%u TAA draws, %u blurs", g_stats.taa_draws, g_stats.blurs);
 }
 
 //----------------------------------------------------------------------------
@@ -685,7 +753,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v2 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
