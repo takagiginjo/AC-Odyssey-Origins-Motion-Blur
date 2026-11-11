@@ -29,6 +29,8 @@
 #include <reshade.hpp>
 
 #include <d3d11_1.h>
+#include <d3d11shader.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <motionblur.h> // generated from shaders/motionblur.hlsl: motionblur_cs
@@ -141,20 +143,38 @@ static void open_log(HMODULE module)
 // of variants, one per quality setting and feature mix, so the set has no
 // fixed size.
 
-static std::unordered_set<void *> g_taa_ps;
+// Where a TAA shader keeps what the blur needs. The games differ (Origins'
+// PassParams buffer is smaller than Odyssey's and everything sits at other
+// slots), so it is read from the shader's own reflection data, by name.
+struct taa_layout
+{
+    UINT motion_slot = 86, depth_slot = 87;
+    UINT pass_slot = 2, inst_slot = 4, taa_slot = 6;       // constant buffer slots
+    UINT pass_bytes = 72 * 16, inst_bytes = 16 * 16, taa_bytes = 8 * 16;
+    UINT far_vec = 53, view_vec = 68, world_vec = 5, prev_vec = 12, depth_vec = 7; // in float4s
+    bool sky = true;      // all of the sky's constants were found
+    bool reflected = false;
+};
+
+static std::unordered_map<void *, taa_layout> g_taa_ps;
 static std::shared_mutex g_taa_mutex;
 static unsigned g_taa_found = 0;
 
-static bool is_taa_ps(void *ps)
+static bool lookup_taa_ps(void *ps, taa_layout *out)
 {
     std::shared_lock<std::shared_mutex> lock(g_taa_mutex);
-    return g_taa_ps.count(ps) != 0;
+    auto it = g_taa_ps.find(ps);
+    if (it == g_taa_ps.end())
+        return false;
+    if (out)
+        *out = it->second;
+    return true;
 }
 
-static void add_taa_ps(void *ps)
+static void add_taa_ps(void *ps, const taa_layout &layout)
 {
     std::unique_lock<std::shared_mutex> lock(g_taa_mutex);
-    g_taa_ps.insert(ps);
+    g_taa_ps[ps] = layout;
     ++g_taa_found;
 }
 
@@ -162,6 +182,74 @@ static void remove_taa_ps(void *ps)
 {
     std::unique_lock<std::shared_mutex> lock(g_taa_mutex);
     g_taa_ps.erase(ps);
+}
+
+// Reads the layout out of the compiled shader. Anything not found keeps the
+// Odyssey defaults and says so.
+static taa_layout reflect_layout(const void *code, size_t size)
+{
+    taa_layout l;
+    ComPtr<ID3D11ShaderReflection> refl;
+    if (FAILED(D3DReflect(code, size, __uuidof(ID3D11ShaderReflection), reinterpret_cast<void **>(refl.GetAddressOf()))) ||
+        !refl)
+        return l;
+    l.reflected = true;
+
+    auto bind = [&](const char *name, UINT *slot) {
+        D3D11_SHADER_INPUT_BIND_DESC d = {};
+        if (SUCCEEDED(refl->GetResourceBindingDescByName(name, &d)))
+        {
+            *slot = d.BindPoint;
+            return true;
+        }
+        return false;
+    };
+    bind("TemporalAA_Motion", &l.motion_slot);
+    bind("TemporalAA_Depth", &l.depth_slot);
+
+    bool ok = true;
+    auto buffer = [&](const char *name, UINT *slot, UINT *bytes) -> ID3D11ShaderReflectionConstantBuffer * {
+        if (!bind(name, slot))
+        {
+            ok = false;
+            return nullptr;
+        }
+        ID3D11ShaderReflectionConstantBuffer *cb = refl->GetConstantBufferByName(name);
+        D3D11_SHADER_BUFFER_DESC bd = {};
+        if (!cb || FAILED(cb->GetDesc(&bd)))
+        {
+            ok = false;
+            return nullptr;
+        }
+        *bytes = bd.Size;
+        return cb;
+    };
+    auto variable = [&](ID3D11ShaderReflectionConstantBuffer *cb, const char *name, UINT *vec) {
+        if (!cb)
+        {
+            ok = false;
+            return;
+        }
+        ID3D11ShaderReflectionVariable *v = cb->GetVariableByName(name);
+        D3D11_SHADER_VARIABLE_DESC vd = {};
+        if (!v || FAILED(v->GetDesc(&vd)) || !vd.Name)
+        {
+            ok = false;
+            return;
+        }
+        *vec = vd.StartOffset / 16;
+    };
+
+    ID3D11ShaderReflectionConstantBuffer *pass = buffer("PassParams_cbuffer", &l.pass_slot, &l.pass_bytes);
+    ID3D11ShaderReflectionConstantBuffer *inst = buffer("InstanceParams_cbuffer", &l.inst_slot, &l.inst_bytes);
+    ID3D11ShaderReflectionConstantBuffer *taa = buffer("TemporalAA_cbuffer", &l.taa_slot, &l.taa_bytes);
+    variable(pass, "zFrontBackValue", &l.far_vec);
+    variable(pass, "RevProjParams", &l.view_vec);
+    variable(pass, "viewToWorld", &l.world_vec);
+    variable(inst, "worldViewProjPrevFrame", &l.prev_vec);
+    variable(taa, "MaxViewDepthParams", &l.depth_vec);
+    l.sky = ok;
+    return l;
 }
 
 static bool contains(const void *data, size_t size, const char *needle)
@@ -187,11 +275,29 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
             continue;
         if (!contains(desc->code, desc->code_size, "TemporalAA_Motion"))
             continue;
-        if (g_taa_found < 6)
-            mb_log("TAA pixel shader %p: color=%d depth=%d", reinterpret_cast<void *>(pipe.handle),
-                   contains(desc->code, desc->code_size, "TemporalAA_Color"),
-                   contains(desc->code, desc->code_size, "TemporalAA_Depth"));
-        add_taa_ps(reinterpret_cast<void *>(pipe.handle));
+        const taa_layout layout = reflect_layout(desc->code, desc->code_size);
+        static taa_layout last_logged;
+        static bool any_logged = false;
+        const bool same = any_logged && last_logged.motion_slot == layout.motion_slot &&
+                          last_logged.depth_slot == layout.depth_slot && last_logged.pass_slot == layout.pass_slot &&
+                          last_logged.inst_slot == layout.inst_slot && last_logged.taa_slot == layout.taa_slot &&
+                          last_logged.pass_bytes == layout.pass_bytes && last_logged.far_vec == layout.far_vec &&
+                          last_logged.view_vec == layout.view_vec && last_logged.world_vec == layout.world_vec &&
+                          last_logged.prev_vec == layout.prev_vec && last_logged.depth_vec == layout.depth_vec &&
+                          last_logged.sky == layout.sky;
+        if (!same)
+        {
+            any_logged = true;
+            last_logged = layout;
+            mb_log("TAA pixel shader %p: reflection %s; motion t%u depth t%u; PassParams b%u (%u bytes), "
+                   "InstanceParams b%u (%u bytes), TemporalAA b%u (%u bytes); sky constants %s "
+                   "(far %u, clip-to-view %u, view-to-world %u, previous matrix %u, depth params %u)",
+                   reinterpret_cast<void *>(pipe.handle), layout.reflected ? "ok" : "failed", layout.motion_slot,
+                   layout.depth_slot, layout.pass_slot, layout.pass_bytes, layout.inst_slot, layout.inst_bytes,
+                   layout.taa_slot, layout.taa_bytes, layout.sky ? "found" : "NOT found", layout.far_vec,
+                   layout.view_vec, layout.world_vec, layout.prev_vec, layout.depth_vec);
+        }
+        add_taa_ps(reinterpret_cast<void *>(pipe.handle), layout);
     }
 }
 
@@ -216,12 +322,14 @@ static UINT g_width = 0, g_height = 0;
 static DXGI_FORMAT g_tex_format = DXGI_FORMAT_UNKNOWN, g_view_format = DXGI_FORMAT_UNKNOWN;
 static bool g_unsupported = false;
 
-// Copies of the constant buffers the TAA shader reads (slots 2, 4 and 6), made
-// at the TAA draw. The sky's motion is worked out from them.
-static const UINT COPY_SLOT[3] = {2, 4, 6};
+// Copies of the constant buffers the TAA shader reads (PassParams,
+// InstanceParams, TemporalAA), made at the TAA draw. The sky's motion is worked
+// out from them. The copies are always as big as the blur shader declares them;
+// a game with smaller buffers fills the start of them.
 static const UINT COPY_BYTES[3] = {72 * 16, 16 * 16, 8 * 16};
 static ComPtr<ID3D11Buffer> g_ccopy[3];
 static bool g_sky_ok = false;
+static taa_layout g_layout; // the layout of the TAA shader last captured
 
 // What the TAA draw gave us.
 static ComPtr<ID3D11Texture2D> g_target;
@@ -351,7 +459,7 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
             return false;
         }
         D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = 32;
+        bd.ByteWidth = 64;
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -441,8 +549,15 @@ static bool ensure_resources(ID3D11Device *dev, const D3D11_TEXTURE2D_DESC &desc
 // Copies the constant buffers the sky's motion is worked out from. The copies
 // are recorded in the command stream at the TAA draw, so they hold what the
 // game had there at that moment.
-static void capture_constants(ID3D11DeviceContext *ctx)
+static void capture_constants(ID3D11DeviceContext *ctx, const taa_layout &layout)
 {
+    if (!layout.sky)
+    {
+        if (g_stats.taa_draws <= 3)
+            mb_log("this TAA shader's layout is missing something the sky needs, the sky stays sharp");
+        g_sky_ok = false;
+        return;
+    }
     ComPtr<ID3D11Device> dev;
     ctx->GetDevice(dev.GetAddressOf());
     if (!ensure_copies(dev.Get()))
@@ -459,8 +574,7 @@ static void capture_constants(ID3D11DeviceContext *ctx)
         return;
     }
 
-    // The first draws: say what is bound in every constant buffer slot, to
-    // compare with the layout this was written for.
+    // The first draw: say what is bound in every constant buffer slot.
     if (g_stats.taa_draws == 1)
     {
         for (UINT slot = 0; slot < 14; ++slot)
@@ -476,12 +590,15 @@ static void capture_constants(ID3D11DeviceContext *ctx)
         }
     }
 
+    const UINT slots[3] = {layout.pass_slot, layout.inst_slot, layout.taa_slot};
+    const UINT sizes[3] = {std::min(layout.pass_bytes, COPY_BYTES[0]), std::min(layout.inst_bytes, COPY_BYTES[1]),
+                           std::min(layout.taa_bytes, COPY_BYTES[2])};
     bool ok = true;
     for (int i = 0; i < 3 && ok; ++i)
     {
         ComPtr<ID3D11Buffer> buf;
         UINT first = 0, num = 0;
-        ctx1->PSGetConstantBuffers1(COPY_SLOT[i], 1, buf.GetAddressOf(), &first, &num);
+        ctx1->PSGetConstantBuffers1(slots[i], 1, buf.GetAddressOf(), &first, &num);
         if (!buf)
         {
             ok = false;
@@ -490,12 +607,12 @@ static void capture_constants(ID3D11DeviceContext *ctx)
         D3D11_BUFFER_DESC bd = {};
         buf->GetDesc(&bd);
         const UINT offset = first * 16;
-        if (offset + COPY_BYTES[i] > bd.ByteWidth)
+        if (offset + sizes[i] > bd.ByteWidth)
         {
             ok = false;
             break;
         }
-        D3D11_BOX box = {offset, 0, 0, offset + COPY_BYTES[i], 1, 1};
+        D3D11_BOX box = {offset, 0, 0, offset + sizes[i], 1, 1};
         ctx->CopySubresourceRegion(g_ccopy[i].Get(), 0, 0, 0, 0, buf.Get(), 0, &box);
     }
     if (ok != g_sky_ok && g_stats.taa_draws <= 3)
@@ -503,7 +620,7 @@ static void capture_constants(ID3D11DeviceContext *ctx)
     g_sky_ok = ok;
 }
 
-static void capture(ID3D11DeviceContext *ctx)
+static void capture(ID3D11DeviceContext *ctx, const taa_layout &layout)
 {
     ComPtr<ID3D11RenderTargetView> rtv;
     ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
@@ -522,14 +639,14 @@ static void capture(ID3D11DeviceContext *ctx)
     }
 
     ComPtr<ID3D11ShaderResourceView> motion;
-    ctx->PSGetShaderResources(86, 1, motion.GetAddressOf());
+    ctx->PSGetShaderResources(layout.motion_slot, 1, motion.GetAddressOf());
     if (!motion)
     {
         ++g_stats.no_motion;
         return;
     }
     ComPtr<ID3D11ShaderResourceView> depth;
-    ctx->PSGetShaderResources(87, 1, depth.GetAddressOf());
+    ctx->PSGetShaderResources(layout.depth_slot, 1, depth.GetAddressOf());
 
     D3D11_RENDER_TARGET_VIEW_DESC rd = {};
     rtv->GetDesc(&rd);
@@ -546,8 +663,9 @@ static void capture(ID3D11DeviceContext *ctx)
     if (std::find(g_taa_targets.begin(), g_taa_targets.end(), raw) == g_taa_targets.end() && g_taa_targets.size() < 8)
         g_taa_targets.push_back(raw);
 
+    g_layout = layout;
     if (g_settings.sky)
-        capture_constants(ctx);
+        capture_constants(ctx, layout);
     else
         g_sky_ok = false;
 
@@ -661,14 +779,22 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     const bool sky = g_settings.sky && g_sky_ok && g_depth && g_ccopy[0] && g_ccopy[1] && g_ccopy[2];
 
     // Constants first, so that nothing is saved before a failure could leave.
-    const float constants[8] = {strength,
-                                g_settings.limit.load(),
-                                float(g_settings.samples.load()),
-                                float(g_frame % 64),
-                                debug ? 1.0f : 0.0f,
-                                sky ? 1.0f : 0.0f,
-                                1.5f,
-                                0.0f};
+    const float constants[16] = {strength,
+                                 g_settings.limit.load(),
+                                 float(g_settings.samples.load()),
+                                 float(g_frame % 64),
+                                 debug ? 1.0f : 0.0f,
+                                 sky ? 1.0f : 0.0f,
+                                 1.5f,
+                                 0.0f,
+                                 float(g_layout.far_vec),
+                                 float(g_layout.view_vec),
+                                 float(g_layout.world_vec),
+                                 float(g_layout.prev_vec),
+                                 float(g_layout.depth_vec),
+                                 0.0f,
+                                 0.0f,
+                                 0.0f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
     {
@@ -866,9 +992,10 @@ static void process(command_list *cmd)
 
     ComPtr<ID3D11PixelShader> ps;
     ctx->PSGetShader(ps.GetAddressOf(), nullptr, nullptr);
-    const bool taa = ps && is_taa_ps(ps.Get());
+    taa_layout layout;
+    const bool taa = ps && lookup_taa_ps(ps.Get(), &layout);
     if (taa)
-        capture(ctx);
+        capture(ctx, layout);
     else if (ps && g_settings.mode == 1)
         find_composite(ctx, ps.Get());
     probe_t86(ctx, taa);
@@ -1126,7 +1253,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v4 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v5 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
