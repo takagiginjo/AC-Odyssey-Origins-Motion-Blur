@@ -69,6 +69,7 @@ struct settings
 {
     std::atomic<bool> enabled{true};
     std::atomic<float> strength{0.5f}; // shutter, 0..1
+    std::atomic<float> scale{0.4f};    // overall scale, these games' vectors are longer than Valhalla's
     std::atomic<float> limit{0.04f};   // longest blur, fraction of the screen height
     std::atomic<int> samples{16};
     std::atomic<bool> sky{true};       // blur the sky too
@@ -79,9 +80,10 @@ static settings g_settings;
 
 static void load_settings()
 {
-    int enabled = 1, strength = 50, limit = 4, samples = 16, sky = 1, mode = ACMB_DEFAULT_MODE, debug = 0;
+    int enabled = 1, strength = 50, scale = 40, limit = 4, samples = 16, sky = 1, mode = ACMB_DEFAULT_MODE, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "MotionBlur", strength);
+    reshade::get_config_value(nullptr, SECTION, "MotionScale", scale);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
     reshade::get_config_value(nullptr, SECTION, "Samples", samples);
     reshade::get_config_value(nullptr, SECTION, "SkyBlur", sky);
@@ -89,6 +91,7 @@ static void load_settings()
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
     g_settings.enabled = enabled != 0;
     g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
+    g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 15)) / 100.0f;
     g_settings.samples = std::clamp(samples, 4, 32);
     g_settings.sky = sky != 0;
@@ -234,6 +237,7 @@ static bool g_composite_armed = false;
 static ID3D11DeviceContext *g_composite_ctx = nullptr;
 static UINT g_composite_cur_slot = 0;
 static unsigned g_composite_done_frame = 0;
+static unsigned g_rejected_logged = 0;
 
 struct statistics
 {
@@ -243,6 +247,7 @@ struct statistics
 static statistics g_stats;
 
 static unsigned g_frame = 0;
+static unsigned g_display_w = 0, g_display_h = 0; // the swap chain, from the overlay runtime
 static int g_probe_left = 0, g_probe_runs = 0;
 
 static DXGI_FORMAT strip_srgb(DXGI_FORMAT f)
@@ -454,6 +459,23 @@ static void capture_constants(ID3D11DeviceContext *ctx)
         return;
     }
 
+    // The first draws: say what is bound in every constant buffer slot, to
+    // compare with the layout this was written for.
+    if (g_stats.taa_draws == 1)
+    {
+        for (UINT slot = 0; slot < 14; ++slot)
+        {
+            ComPtr<ID3D11Buffer> b;
+            UINT first = 0, num = 0;
+            ctx1->PSGetConstantBuffers1(slot, 1, b.GetAddressOf(), &first, &num);
+            D3D11_BUFFER_DESC d = {};
+            if (b)
+                b->GetDesc(&d);
+            mb_log("  TAA draw, constant buffer slot %u: %s, buffer %u bytes, first %u, count %u", slot,
+                   b ? "bound" : "empty", d.ByteWidth, first, num);
+        }
+    }
+
     bool ok = true;
     for (int i = 0; i < 3 && ok; ++i)
     {
@@ -622,7 +644,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     if (!tex || !g_motion)
         return;
     const bool debug = g_settings.debug;
-    const float strength = g_settings.strength;
+    const float strength = g_settings.strength * g_settings.scale;
     if (strength <= 0.0f && !debug)
         return;
 
@@ -704,7 +726,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     ctx->CopyResource(tex, g_dst.Get());
 
     if (++g_stats.blurs == 1)
-        mb_log("first blur ran (strength %d%%, limit %d%%, sky %s)", int(std::lround(strength * 100.0f)),
+        mb_log("first blur ran (shutter %d%%, limit %d%%, sky %s)", int(std::lround(strength * 100.0f)),
                int(std::lround(g_settings.limit * 100.0f)), sky ? "on" : "off");
 }
 
@@ -728,7 +750,7 @@ static void find_composite(ID3D11DeviceContext *ctx, ID3D11PixelShader *ps)
     }
 
     // Learning: only for a while, only a few shaders.
-    if (g_frame < 90 || g_frame > 900 || g_composite_slot.size() >= 4)
+    if (g_frame < 90 || g_frame > 2400 || g_composite_slot.size() >= 8 || g_rejected_logged >= 10)
         return;
 
     ID3D11ShaderResourceView *srvs[128] = {};
@@ -751,16 +773,10 @@ static void find_composite(ID3D11DeviceContext *ctx, ID3D11PixelShader *ps)
     if (found_slot < 0)
         return;
 
-    // The frame is also read by TAA passes themselves (history); not those.
-    {
-        std::shared_lock<std::shared_mutex> lock(g_taa_mutex);
-        if (g_taa_ps.count(ps))
-            return;
-    }
-
     ComPtr<ID3D11RenderTargetView> rtv;
     ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
     unsigned w = 0, h = 0, f = 0;
+    bool writes_taa_frame = false;
     if (rtv)
     {
         ComPtr<ID3D11Resource> r;
@@ -773,11 +789,37 @@ static void find_composite(ID3D11DeviceContext *ctx, ID3D11PixelShader *ps)
             w = d.Width;
             h = d.Height;
             f = unsigned(d.Format);
+            writes_taa_frame = std::find(g_taa_targets.begin(), g_taa_targets.end(), static_cast<void *>(t.Get())) !=
+                               g_taa_targets.end();
         }
     }
+
+    // The composite is the pass that turns the TAA frame into a picture of the
+    // size of the screen. When the game renders below the screen's size that is
+    // the pass that writes a screen-sized target. At full size there is no
+    // size to go by, so it has to write a plain 8-bit picture. Passes that
+    // write HDR targets, or the TAA frame itself, are other things (history,
+    // bloom, depth of field).
+    const bool ldr = f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                     f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                     f == DXGI_FORMAT_R10G10B10A2_UNORM;
+    D3D11_TEXTURE2D_DESC taa = {};
+    if (g_target)
+        g_target->GetDesc(&taa);
+    const bool upscaling = g_display_w != 0 && taa.Width != 0 && taa.Width < g_display_w;
+    const bool accept = !writes_taa_frame && w != 0 && (upscaling ? w == g_display_w : (w == taa.Width && ldr));
+
+    if (!accept)
+    {
+        ++g_rejected_logged;
+        mb_log("not the composite: pixel shader %p reads the TAA frame at t%d, writes %ux%u format %u (screen %ux%u)",
+               static_cast<void *>(ps), found_slot, w, h, f, g_display_w, g_display_h);
+        return;
+    }
+
     g_composite_slot[ps] = UINT(found_slot);
-    mb_log("composite candidate: pixel shader %p reads the TAA frame at t%d, writes %ux%u format %u",
-           static_cast<void *>(ps), found_slot, w, h, f);
+    mb_log("composite candidate: pixel shader %p reads the TAA frame at t%d, writes %ux%u format %u", static_cast<void *>(ps),
+           found_slot, w, h, f);
     g_composite_armed = true;
     g_composite_ctx = ctx;
     g_composite_cur_slot = UINT(found_slot);
@@ -962,15 +1004,20 @@ static void on_destroy_device(device *dev)
 static void on_init_effect_runtime(effect_runtime *)
 {
     load_settings();
-    mb_log("settings: %s, motion blur %d%%, longest blur %d%%, %d samples, sky %d, mode %d, debug %d",
+    mb_log("settings: %s, motion blur %d%% (scale %d%%), longest blur %d%%, %d samples, sky %d, mode %d, debug %d",
            g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
+           int(std::lround(g_settings.scale * 100.0f)),
            int(std::lround(g_settings.limit * 100.0f)), g_settings.samples.load(), g_settings.sky ? 1 : 0,
            g_settings.mode.load(), g_settings.debug ? 1 : 0);
 }
 
-static void on_present(effect_runtime *)
+static void on_present(effect_runtime *runtime)
 {
+    uint32_t sw = 0, sh = 0;
+    runtime->get_screenshot_width_and_height(&sw, &sh);
     std::lock_guard<std::mutex> lock(g_state_mutex);
+    g_display_w = sw;
+    g_display_h = sh;
     ++g_frame;
     g_pending = false; // nothing carries over from one frame to the next
     g_pending_ctx = nullptr;
@@ -1006,6 +1053,16 @@ static void draw_window(effect_runtime *)
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Blurs along the game's motion vectors, on the finished frame before the HUD. "
                           "100%% is a shutter open for a whole frame, 0 switches it off.");
+
+    int scale = int(std::lround(g_settings.scale * 100.0f));
+    if (ImGui::SliderInt("Overall scale", &scale, 10, 100, "%d%%"))
+    {
+        g_settings.scale = float(scale) / 100.0f;
+        reshade::set_config_value(nullptr, SECTION, "MotionScale", scale);
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Multiplies the Motion blur slider. These games' motion vectors give a stronger blur "
+                          "than Valhalla's for the same setting, so this starts at 40%%.");
 
     int limit = int(std::lround(g_settings.limit * 100.0f));
     if (ImGui::SliderInt("Longest blur", &limit, 1, 15, "%d%%"))
@@ -1069,7 +1126,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v3 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v4 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
