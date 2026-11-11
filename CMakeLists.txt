@@ -28,7 +28,7 @@ function(add_motionblur target output game mode)
         deps/reshade/include
         deps/imgui
         ${CMAKE_CURRENT_BINARY_DIR}/shaders)
-    target_link_libraries(${target} PRIVATE d3d11 dxgi)
+    target_link_libraries(${target} PRIVATE d3d11 dxgi d3dcompiler)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS "ACMB_GAME=\"${game}\"" ACMB_DEFAULT_MODE=${mode})
     target_compile_options(${target} PRIVATE /W3 /utf-8)
     set_target_properties(${target} PROPERTIES OUTPUT_NAME ${output} SUFFIX ".addon64")
