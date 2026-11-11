@@ -16,6 +16,7 @@ under `[MotionBlur]`:
 | --- | --- |
 | `Enabled` | 0 or 1 |
 | `MotionBlur` | 0 to 100 |
+| `MotionScale` | 10 to 100, multiplies `MotionBlur` (default 40) |
 | `MotionBlurLimit` | 1 to 15 |
 | `Samples` | 4 to 32 |
 | `SkyBlur` | 0 or 1 |
