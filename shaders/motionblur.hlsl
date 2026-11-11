@@ -27,6 +27,10 @@ cbuffer constants : register(b0)
     float sky_enabled;   // 1 = blur the sky too
     float sky_deadzone;  // sky motion below this many pixels is camera jitter, not motion
     float padding;
+    // Where things are in the constant buffers, in float4s. They differ between
+    // the games, so the add-on reads them from the TAA shader's own layout.
+    float4 layout0;      // zFrontBackValue, RevProjParams (ClipXYZToViewPos), viewToWorld, worldViewProjPrevFrame
+    float4 layout1;      // MaxViewDepthParams
 };
 
 cbuffer pass_params : register(b1)
@@ -85,20 +89,24 @@ bool sky_motion(float2 uv, out float2 m)
             nearest = min(nearest, depth_tex.Load(int3(q, 0)).x);
         }
     }
-    float threshold = (cb6[7].x - cb6[7].y) / (cb6[7].z - cb6[7].w);
+    int i_far = int(layout0.x), i_view = int(layout0.y), i_world = int(layout0.z), i_prev = int(layout0.w);
+    int i_depth = int(layout1.x);
+    float4 dp_ = cb6[i_depth];
+    float threshold = (dp_.x - dp_.y) / (dp_.z - dp_.w);
     if (!(nearest >= threshold))
         return false;
 
     // Far-plane point of this pixel -> view space -> world space.
-    float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, cb2[53].y, 1.0);
-    float4 h = float4(dot(clip, cb2[68]), dot(clip, cb2[69]), dot(clip, cb2[70]), dot(clip, cb2[71]));
+    float4 clip = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, cb2[i_far].y, 1.0);
+    float4 h = float4(dot(clip, cb2[i_view]), dot(clip, cb2[i_view + 1]), dot(clip, cb2[i_view + 2]),
+                      dot(clip, cb2[i_view + 3]));
     if (abs(h.w) < 1.0e-6)
         return false;
     float4 view = float4(h.xyz / h.w, 1.0);
-    float4 world = float4(dot(view, cb2[5]), dot(view, cb2[6]), dot(view, cb2[7]), 1.0);
+    float4 world = float4(dot(view, cb2[i_world]), dot(view, cb2[i_world + 1]), dot(view, cb2[i_world + 2]), 1.0);
 
     // Last frame's camera.
-    float4 prev = float4(dot(world, cb4[12]), dot(world, cb4[13]), 0.0, dot(world, cb4[15]));
+    float4 prev = float4(dot(world, cb4[i_prev]), dot(world, cb4[i_prev + 1]), 0.0, dot(world, cb4[i_prev + 3]));
     if (prev.w < 1.0e-6)
         return false;
     float2 prev_uv = (prev.xy / prev.w) * float2(0.5, -0.5) + 0.5;
