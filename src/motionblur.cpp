@@ -14,8 +14,7 @@
 //      nothing has been drawn on the frame yet. The frame is copied, blurred
 //      along the motion vectors by a compute shader, and copied back. Sky
 //      pixels have no motion vectors; they are found with the game's own sky
-//      test and either left alone or blurred with the motion the camera gives
-//      them.
+//      test and blurred with the motion the camera gives them.
 //
 // This add-on is named so that it loads before the DLSS mod. That way it sees
 // the TAA draw even when the DLSS mod takes it over.
@@ -64,34 +63,43 @@ static const char *SECTION = "MotionBlur";
 //----------------------------------------------------------------------------
 // Settings
 
+// What each game starts with, and the most its sliders go to. These are the
+// values that looked right in play: past them the blur is too much.
+#ifdef ACMB_IS_ORIGINS
+#define ACMB_MAX_BLUR 100
+#define ACMB_MAX_SCALE 60
+#else
+#define ACMB_MAX_BLUR 70
+#define ACMB_MAX_SCALE 40
+#endif
+#define ACMB_DEFAULT_BLUR ACMB_MAX_BLUR
+#define ACMB_DEFAULT_SCALE ACMB_MAX_SCALE
+#define ACMB_DEFAULT_LIMIT 2
+
+static const int SAMPLES = 16; // taps along each blur
+
 struct settings
 {
     std::atomic<bool> enabled{true};
-    std::atomic<float> strength{0.5f}; // shutter, 0..1
-    std::atomic<float> scale{0.4f};    // overall scale, these games' vectors are longer than Valhalla's
-    std::atomic<float> limit{0.04f};   // longest blur, fraction of the screen height
-    std::atomic<int> samples{16};
-    std::atomic<bool> sky{false};      // blur the sky too (off: the sky is found and left sharp)
-    std::atomic<bool> debug{false};    // show the decoded motion vectors
+    std::atomic<float> strength{ACMB_DEFAULT_BLUR / 100.0f}; // shutter, 0..1
+    std::atomic<float> scale{ACMB_DEFAULT_SCALE / 100.0f};   // overall scale, multiplies the shutter
+    std::atomic<float> limit{ACMB_DEFAULT_LIMIT / 100.0f};   // longest blur, fraction of the screen height
+    std::atomic<bool> debug{false};                          // show the decoded motion vectors
 };
 static settings g_settings;
 
 static void load_settings()
 {
-    int enabled = 1, strength = 50, scale = 40, limit = 4, samples = 16, sky = 0, debug = 0;
+    int enabled = 1, strength = ACMB_DEFAULT_BLUR, scale = ACMB_DEFAULT_SCALE, limit = ACMB_DEFAULT_LIMIT, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "MotionBlur", strength);
     reshade::get_config_value(nullptr, SECTION, "MotionScale", scale);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
-    reshade::get_config_value(nullptr, SECTION, "Samples", samples);
-    reshade::get_config_value(nullptr, SECTION, "SkyBlur", sky);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
     g_settings.enabled = enabled != 0;
-    g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
-    g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
+    g_settings.strength = float(std::clamp(strength, 0, ACMB_MAX_BLUR)) / 100.0f;
+    g_settings.scale = float(std::clamp(scale, 10, ACMB_MAX_SCALE)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 15)) / 100.0f;
-    g_settings.samples = std::clamp(samples, 4, 32);
-    g_settings.sky = sky != 0;
     g_settings.debug = debug != 0;
 }
 
@@ -828,18 +836,18 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     if (!g_motion)
         return;
 
-    // Sky pixels are found whenever the constants are there, so that they are
-    // either blurred with the camera's motion or left alone, never smeared with
-    // vectors that mean nothing.
+    // Sky pixels are found with the game's own sky test and blurred with the
+    // motion the camera gives them, never with the motion texture, which holds
+    // nothing for the sky.
     const bool sky = g_sky_ok && g_depth && g_ccopy[0] && g_ccopy[1] && g_ccopy[2];
 
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[16] = {strength,
                                  g_settings.limit.load(),
-                                 float(g_settings.samples.load()),
+                                 float(SAMPLES),
                                  float(g_frame % 64),
                                  debug ? 1.0f : 0.0f,
-                                 (sky && g_settings.sky) ? 1.0f : 0.0f,
+                                 sky ? 1.0f : 0.0f,
                                  1.5f,
                                  sky ? 1.0f : 0.0f,
                                  float(g_layout.far_vec),
@@ -908,7 +916,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
 
     if (++g_stats.blurs == 1)
         mb_log("first blur ran (shutter %d%%, limit %d%%, sky %s)", int(std::lround(strength * 100.0f)),
-               int(std::lround(g_settings.limit * 100.0f)), sky ? "on" : "off");
+               int(std::lround(g_settings.limit * 100.0f)), sky ? "on" : "off (sky constants missing)");
 }
 
 //----------------------------------------------------------------------------
@@ -1020,11 +1028,9 @@ static void on_destroy_device(device *dev)
 static void on_init_effect_runtime(effect_runtime *)
 {
     load_settings();
-    mb_log("settings: %s, motion blur %d%% (scale %d%%), longest blur %d%%, %d samples, sky %d, debug %d",
-           g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
-           int(std::lround(g_settings.scale * 100.0f)),
-           int(std::lround(g_settings.limit * 100.0f)), g_settings.samples.load(), g_settings.sky ? 1 : 0,
-           g_settings.debug ? 1 : 0);
+    mb_log("settings: %s, motion blur %d%% (scale %d%%), longest blur %d%%, debug %d", g_settings.enabled ? "on" : "off",
+           int(std::lround(g_settings.strength * 100.0f)), int(std::lround(g_settings.scale * 100.0f)),
+           int(std::lround(g_settings.limit * 100.0f)), g_settings.debug ? 1 : 0);
 }
 
 static void on_present(effect_runtime *)
@@ -1054,24 +1060,24 @@ static void draw_window(effect_runtime *)
     }
 
     int blur = int(std::lround(g_settings.strength * 100.0f));
-    if (ImGui::SliderInt("Motion blur", &blur, 0, 100, "%d%%"))
+    if (ImGui::SliderInt("Motion blur", &blur, 0, ACMB_MAX_BLUR, "%d%%"))
     {
         g_settings.strength = float(blur) / 100.0f;
         reshade::set_config_value(nullptr, SECTION, "MotionBlur", blur);
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Blurs along the game's motion vectors, on the finished frame before the HUD. "
-                          "100%% is a shutter open for a whole frame, 0 switches it off.");
+                          "0 switches it off. The top of the slider is the most this game looks right with.");
 
     int scale = int(std::lround(g_settings.scale * 100.0f));
-    if (ImGui::SliderInt("Overall scale", &scale, 10, 100, "%d%%"))
+    if (ImGui::SliderInt("Overall scale", &scale, 10, ACMB_MAX_SCALE, "%d%%"))
     {
         g_settings.scale = float(scale) / 100.0f;
         reshade::set_config_value(nullptr, SECTION, "MotionScale", scale);
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Multiplies the Motion blur slider. These games' motion vectors give a stronger blur "
-                          "than Valhalla's for the same setting, so this starts at 40%%.");
+                          "than Valhalla's for the same setting, so the two are used together.");
 
     int limit = int(std::lround(g_settings.limit * 100.0f));
     if (ImGui::SliderInt("Longest blur", &limit, 1, 15, "%d%%"))
@@ -1082,23 +1088,6 @@ static void draw_window(effect_runtime *)
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("The longest streak, as a percentage of the screen height. "
                           "Keeps fast turns from smearing.");
-
-    int samples = g_settings.samples;
-    if (ImGui::SliderInt("Samples", &samples, 4, 32))
-    {
-        g_settings.samples = samples;
-        reshade::set_config_value(nullptr, SECTION, "Samples", samples);
-    }
-
-    bool sky = g_settings.sky;
-    if (ImGui::Checkbox("Blur the sky", &sky))
-    {
-        g_settings.sky = sky;
-        reshade::set_config_value(nullptr, SECTION, "SkyBlur", sky ? 1 : 0);
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("The sky has no motion vectors of its own, so its motion is worked out from the camera, "
-                          "the way the game's TAA does it.");
 
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion vectors (debug)", &debug))
@@ -1124,7 +1113,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v7 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v8.1 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);

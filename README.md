@@ -15,12 +15,11 @@ under `[MotionBlur]`:
 | Key | Values |
 | --- | --- |
 | `Enabled` | 0 or 1 |
-| `MotionBlur` | 0 to 100 |
-| `MotionScale` | 10 to 100, multiplies `MotionBlur` (default 40) |
-| `MotionBlurLimit` | 1 to 15 |
-| `Samples` | 4 to 32 |
-| `SkyBlur` | 0 or 1 |
-| `Mode` | 0 = after TAA, 1 = at composite (use this one when DLSS upscales) |
+| `MotionBlur` | 0 to 70 in Odyssey, 0 to 100 in Origins (starts at the top) |
+| `MotionScale` | 10 to 40 in Odyssey, 10 to 60 in Origins (starts at the top), multiplies `MotionBlur` |
+| `MotionBlurLimit` | 1 to 15 (starts at 2) |
 | `Debug` | 1 shows the decoded motion vectors |
+
+The sky is always blurred, with the motion the camera gives it.
 
 The log, `00-ACOdyssey-MotionBlur.log`, is written next to the add-on.
