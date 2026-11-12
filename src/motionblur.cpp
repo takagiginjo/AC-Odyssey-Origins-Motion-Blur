@@ -9,17 +9,16 @@
 //      On a TAA draw it takes note of the frame the pass writes, the motion
 //      vectors (t86) and depth (t87) it reads, and it copies the three
 //      constant buffers the sky's motion is worked out from.
-//   3. The blur runs at one of two points, "Blur point" in the overlay:
-//        After TAA     right after the TAA draw, on the frame it wrote.
-//        At composite  on the draw that reads that frame, on whatever texture
-//                      that draw reads once the DLSS mod has had its say. This
-//                      is the one that works when DLSS upscales.
-//      The frame is copied, blurred along the motion vectors by a compute
-//      shader, and copied back.
+//   3. At the next draw after that (or when a deferred command list closes),
+//      the TAA pass and whatever the DLSS mod does with it are finished and
+//      nothing has been drawn on the frame yet. The frame is copied, blurred
+//      along the motion vectors by a compute shader, and copied back. Sky
+//      pixels have no motion vectors; they are found with the game's own sky
+//      test and either left alone or blurred with the motion the camera gives
+//      them.
 //
 // This add-on is named so that it loads before the DLSS mod. That way it sees
-// the TAA draw even when the DLSS mod takes it over. The handlers that must
-// run after the DLSS mod's are registered later, once everything has loaded.
+// the TAA draw even when the DLSS mod takes it over.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -41,6 +40,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
@@ -53,9 +53,6 @@ using namespace reshade::api;
 
 #ifndef ACMB_GAME
 #define ACMB_GAME "Origins and Odyssey"
-#endif
-#ifndef ACMB_DEFAULT_MODE
-#define ACMB_DEFAULT_MODE 0
 #endif
 
 extern "C" __declspec(dllexport) const char *NAME = "Motion Blur (" ACMB_GAME ")";
@@ -74,22 +71,20 @@ struct settings
     std::atomic<float> scale{0.4f};    // overall scale, these games' vectors are longer than Valhalla's
     std::atomic<float> limit{0.04f};   // longest blur, fraction of the screen height
     std::atomic<int> samples{16};
-    std::atomic<bool> sky{true};       // blur the sky too
-    std::atomic<int> mode{ACMB_DEFAULT_MODE}; // 0 = after TAA, 1 = at composite
+    std::atomic<bool> sky{false};      // blur the sky too (off: the sky is found and left sharp)
     std::atomic<bool> debug{false};    // show the decoded motion vectors
 };
 static settings g_settings;
 
 static void load_settings()
 {
-    int enabled = 1, strength = 50, scale = 40, limit = 4, samples = 16, sky = 1, mode = ACMB_DEFAULT_MODE, debug = 0;
+    int enabled = 1, strength = 50, scale = 40, limit = 4, samples = 16, sky = 0, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
     reshade::get_config_value(nullptr, SECTION, "MotionBlur", strength);
     reshade::get_config_value(nullptr, SECTION, "MotionScale", scale);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
     reshade::get_config_value(nullptr, SECTION, "Samples", samples);
     reshade::get_config_value(nullptr, SECTION, "SkyBlur", sky);
-    reshade::get_config_value(nullptr, SECTION, "Mode", mode);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
     g_settings.enabled = enabled != 0;
     g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
@@ -97,7 +92,6 @@ static void load_settings()
     g_settings.limit = float(std::clamp(limit, 1, 15)) / 100.0f;
     g_settings.samples = std::clamp(samples, 4, 32);
     g_settings.sky = sky != 0;
-    g_settings.mode = std::clamp(mode, 0, 1);
     g_settings.debug = debug != 0;
 }
 
@@ -152,8 +146,9 @@ struct taa_layout
     UINT pass_slot = 2, inst_slot = 4, taa_slot = 6;       // constant buffer slots
     UINT pass_bytes = 72 * 16, inst_bytes = 16 * 16, taa_bytes = 8 * 16;
     UINT far_vec = 53, view_vec = 68, world_vec = 5, prev_vec = 12, depth_vec = 7; // in float4s
-    bool sky = true;      // all of the sky's constants were found
+    bool sky = true;      // all of the sky's constants were found, or known
     bool reflected = false;
+    bool fallback = false; // the offsets are built in, not read from the shader
 };
 
 static std::unordered_map<void *, taa_layout> g_taa_ps;
@@ -224,31 +219,111 @@ static taa_layout reflect_layout(const void *code, size_t size)
         *bytes = bd.Size;
         return cb;
     };
-    auto variable = [&](ID3D11ShaderReflectionConstantBuffer *cb, const char *name, UINT *vec) {
-        if (!cb)
+    // The games' constant buffers hold one big struct, so the fields are
+    // members of a variable's type, not variables themselves. Look in both.
+    std::function<bool(ID3D11ShaderReflectionType *, const char *, UINT, UINT *, int)> find_member;
+    find_member = [&](ID3D11ShaderReflectionType *type, const char *name, UINT base, UINT *out, int depth) -> bool {
+        D3D11_SHADER_TYPE_DESC td = {};
+        if (!type || depth > 4 || FAILED(type->GetDesc(&td)))
+            return false;
+        for (UINT i = 0; i < td.Members; ++i)
         {
+            ID3D11ShaderReflectionType *mt = type->GetMemberTypeByIndex(i);
+            D3D11_SHADER_TYPE_DESC md = {};
+            if (!mt || FAILED(mt->GetDesc(&md)))
+                continue;
+            const UINT offset = base + md.Offset;
+            const char *mname = type->GetMemberTypeName(i);
+            if (mname && strcmp(mname, name) == 0)
+            {
+                *out = offset;
+                return true;
+            }
+            if (md.Members > 0 && find_member(mt, name, offset, out, depth + 1))
+                return true;
+        }
+        return false;
+    };
+    auto variable = [&](ID3D11ShaderReflectionConstantBuffer *cb, const char *name, UINT *vec, UINT limit) {
+        UINT offset = 0;
+        bool found = false;
+        if (cb)
+        {
+            ID3D11ShaderReflectionVariable *v = cb->GetVariableByName(name);
+            D3D11_SHADER_VARIABLE_DESC vd = {};
+            if (v && SUCCEEDED(v->GetDesc(&vd)) && vd.Name)
+            {
+                offset = vd.StartOffset;
+                found = true;
+            }
+            D3D11_SHADER_BUFFER_DESC bd = {};
+            if (!found && SUCCEEDED(cb->GetDesc(&bd)))
+            {
+                for (UINT i = 0; i < bd.Variables && !found; ++i)
+                {
+                    ID3D11ShaderReflectionVariable *var = cb->GetVariableByIndex(i);
+                    D3D11_SHADER_VARIABLE_DESC d = {};
+                    if (var && SUCCEEDED(var->GetDesc(&d)))
+                        found = find_member(var->GetType(), name, d.StartOffset, &offset, 0);
+                }
+            }
+        }
+        if (!found || offset / 16 >= limit)
+        {
+            static int reported = 0;
+            if (reported++ < 8)
+                mb_log("  layout: %s %s", name, found ? "is outside the part of the buffer that gets copied" : "not found");
             ok = false;
             return;
         }
-        ID3D11ShaderReflectionVariable *v = cb->GetVariableByName(name);
-        D3D11_SHADER_VARIABLE_DESC vd = {};
-        if (!v || FAILED(v->GetDesc(&vd)) || !vd.Name)
-        {
-            ok = false;
-            return;
-        }
-        *vec = vd.StartOffset / 16;
+        *vec = offset / 16;
     };
 
     ID3D11ShaderReflectionConstantBuffer *pass = buffer("PassParams_cbuffer", &l.pass_slot, &l.pass_bytes);
     ID3D11ShaderReflectionConstantBuffer *inst = buffer("InstanceParams_cbuffer", &l.inst_slot, &l.inst_bytes);
     ID3D11ShaderReflectionConstantBuffer *taa = buffer("TemporalAA_cbuffer", &l.taa_slot, &l.taa_bytes);
-    variable(pass, "zFrontBackValue", &l.far_vec);
-    variable(pass, "RevProjParams", &l.view_vec);
-    variable(pass, "viewToWorld", &l.world_vec);
-    variable(inst, "worldViewProjPrevFrame", &l.prev_vec);
-    variable(taa, "MaxViewDepthParams", &l.depth_vec);
+    variable(pass, "zFrontBackValue", &l.far_vec, 72);
+    variable(pass, "RevProjParams", &l.view_vec, 72 - 3);
+    variable(pass, "viewToWorld", &l.world_vec, 72 - 2);
+    variable(inst, "worldViewProjPrevFrame", &l.prev_vec, 16 - 3);
+    variable(taa, "MaxViewDepthParams", &l.depth_vec, 8);
     l.sky = ok;
+
+    // The shader's own description did not give every offset. The two games
+    // keep these fields at the offsets their DLSS mods use; which set applies
+    // follows from the size of the PassParams buffer (the rest of it is the
+    // same). Better than no sky at all.
+    if (!ok)
+    {
+        l.fallback = true;
+        l.sky = true;
+        l.prev_vec = 12;
+        l.depth_vec = 7;
+        if (l.pass_bytes == 72 * 16)
+        {
+            l.far_vec = 53;
+            l.view_vec = 68;
+            l.world_vec = 5;
+        }
+        else if (l.pass_bytes > 61 * 16)
+        {
+            l.far_vec = 44;
+            l.view_vec = 57;
+            l.world_vec = 4;
+        }
+        else
+        {
+#ifdef ACMB_IS_ORIGINS
+            l.far_vec = 44;
+            l.view_vec = 57;
+            l.world_vec = 4;
+#else
+            l.far_vec = 53;
+            l.view_vec = 68;
+            l.world_vec = 5;
+#endif
+        }
+    }
     return l;
 }
 
@@ -284,17 +359,17 @@ static void on_init_pipeline(device *dev, pipeline_layout, uint32_t count, const
                           last_logged.pass_bytes == layout.pass_bytes && last_logged.far_vec == layout.far_vec &&
                           last_logged.view_vec == layout.view_vec && last_logged.world_vec == layout.world_vec &&
                           last_logged.prev_vec == layout.prev_vec && last_logged.depth_vec == layout.depth_vec &&
-                          last_logged.sky == layout.sky;
+                          last_logged.sky == layout.sky && last_logged.fallback == layout.fallback;
         if (!same)
         {
             any_logged = true;
             last_logged = layout;
             mb_log("TAA pixel shader %p: reflection %s; motion t%u depth t%u; PassParams b%u (%u bytes), "
-                   "InstanceParams b%u (%u bytes), TemporalAA b%u (%u bytes); sky constants %s "
+                   "InstanceParams b%u (%u bytes), TemporalAA b%u (%u bytes); sky constants %s%s "
                    "(far %u, clip-to-view %u, view-to-world %u, previous matrix %u, depth params %u)",
                    reinterpret_cast<void *>(pipe.handle), layout.reflected ? "ok" : "failed", layout.motion_slot,
                    layout.depth_slot, layout.pass_slot, layout.pass_bytes, layout.inst_slot, layout.inst_bytes,
-                   layout.taa_slot, layout.taa_bytes, layout.sky ? "found" : "NOT found", layout.far_vec,
+                   layout.taa_slot, layout.taa_bytes, layout.sky ? "found" : "NOT found", layout.fallback ? " (built-in offsets)" : "", layout.far_vec,
                    layout.view_vec, layout.world_vec, layout.prev_vec, layout.depth_vec);
         }
         add_taa_ps(reinterpret_cast<void *>(pipe.handle), layout);
@@ -338,24 +413,14 @@ static DXGI_FORMAT g_target_view_format = DXGI_FORMAT_UNKNOWN;
 static bool g_pending = false;
 static ID3D11DeviceContext *g_pending_ctx = nullptr; // the context the TAA draw was on, immediate or deferred
 
-// "At composite" mode.
-static std::vector<void *> g_taa_targets;                   // the frames the TAA passes have written
-static std::unordered_map<void *, UINT> g_composite_slot;   // composite pixel shader -> slot it reads the frame at
-static bool g_composite_armed = false;
-static ID3D11DeviceContext *g_composite_ctx = nullptr;
-static UINT g_composite_cur_slot = 0;
-static unsigned g_composite_done_frame = 0;
-static unsigned g_rejected_logged = 0;
-
 struct statistics
 {
-    unsigned draws_immediate = 0, draws_deferred = 0, taa_draws = 0, blurs = 0, composite_blurs = 0;
-    unsigned no_render_target = 0, no_motion = 0, not_2d = 0, t86_logged = 0, composite_logged = 0;
+    unsigned draws_immediate = 0, draws_deferred = 0, taa_draws = 0, blurs = 0;
+    unsigned no_render_target = 0, no_motion = 0, not_2d = 0, t86_logged = 0;
 };
 static statistics g_stats;
 
 static unsigned g_frame = 0;
-static unsigned g_display_w = 0, g_display_h = 0; // the swap chain, from the overlay runtime
 static int g_probe_left = 0, g_probe_runs = 0;
 
 static DXGI_FORMAT strip_srgb(DXGI_FORMAT f)
@@ -387,9 +452,6 @@ static void release_resources()
 {
     g_pending = false;
     g_pending_ctx = nullptr;
-    g_composite_armed = false;
-    g_composite_ctx = nullptr;
-    g_taa_targets.clear();
     g_target.Reset();
     g_motion.Reset();
     g_depth.Reset();
@@ -659,21 +721,11 @@ static void capture(ID3D11DeviceContext *ctx, const taa_layout &layout)
     g_target_view_format = typed_format(rd.Format != DXGI_FORMAT_UNKNOWN ? rd.Format : td.Format);
     ++g_stats.taa_draws;
 
-    void *raw = tex.Get();
-    if (std::find(g_taa_targets.begin(), g_taa_targets.end(), raw) == g_taa_targets.end() && g_taa_targets.size() < 8)
-        g_taa_targets.push_back(raw);
-
     g_layout = layout;
-    if (g_settings.sky)
-        capture_constants(ctx, layout);
-    else
-        g_sky_ok = false;
+    capture_constants(ctx, layout);
 
-    if (g_settings.mode == 0)
-    {
-        g_pending = true;
-        g_pending_ctx = ctx;
-    }
+    g_pending = true;
+    g_pending_ctx = ctx;
 
     if (g_stats.taa_draws <= 3)
     {
@@ -776,7 +828,10 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     if (!g_motion)
         return;
 
-    const bool sky = g_settings.sky && g_sky_ok && g_depth && g_ccopy[0] && g_ccopy[1] && g_ccopy[2];
+    // Sky pixels are found whenever the constants are there, so that they are
+    // either blurred with the camera's motion or left alone, never smeared with
+    // vectors that mean nothing.
+    const bool sky = g_sky_ok && g_depth && g_ccopy[0] && g_ccopy[1] && g_ccopy[2];
 
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[16] = {strength,
@@ -784,9 +839,9 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                  float(g_settings.samples.load()),
                                  float(g_frame % 64),
                                  debug ? 1.0f : 0.0f,
-                                 sky ? 1.0f : 0.0f,
+                                 (sky && g_settings.sky) ? 1.0f : 0.0f,
                                  1.5f,
-                                 0.0f,
+                                 sky ? 1.0f : 0.0f,
                                  float(g_layout.far_vec),
                                  float(g_layout.view_vec),
                                  float(g_layout.world_vec),
@@ -857,101 +912,6 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
 }
 
 //----------------------------------------------------------------------------
-// "At composite": find the draw that reads the TAA frame.
-
-// Early handler, before the DLSS mod's. Learns which pixel shaders read the
-// frame the TAA pass wrote and arms the blur for the late handler.
-static void find_composite(ID3D11DeviceContext *ctx, ID3D11PixelShader *ps)
-{
-    if (g_taa_targets.empty() || g_composite_done_frame == g_frame)
-        return;
-
-    auto known = g_composite_slot.find(ps);
-    if (known != g_composite_slot.end())
-    {
-        g_composite_armed = true;
-        g_composite_ctx = ctx;
-        g_composite_cur_slot = known->second;
-        return;
-    }
-
-    // Learning: only for a while, only a few shaders.
-    if (g_frame < 90 || g_frame > 2400 || g_composite_slot.size() >= 8 || g_rejected_logged >= 10)
-        return;
-
-    ID3D11ShaderResourceView *srvs[128] = {};
-    ctx->PSGetShaderResources(0, 128, srvs);
-    int found_slot = -1;
-    for (UINT i = 0; i < 128; ++i)
-    {
-        if (!srvs[i])
-            continue;
-        if (found_slot < 0)
-        {
-            ComPtr<ID3D11Resource> r;
-            srvs[i]->GetResource(r.GetAddressOf());
-            if (std::find(g_taa_targets.begin(), g_taa_targets.end(), static_cast<void *>(r.Get())) !=
-                g_taa_targets.end())
-                found_slot = int(i);
-        }
-        srvs[i]->Release();
-    }
-    if (found_slot < 0)
-        return;
-
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ctx->OMGetRenderTargets(1, rtv.GetAddressOf(), nullptr);
-    unsigned w = 0, h = 0, f = 0;
-    bool writes_taa_frame = false;
-    if (rtv)
-    {
-        ComPtr<ID3D11Resource> r;
-        rtv->GetResource(r.GetAddressOf());
-        ComPtr<ID3D11Texture2D> t;
-        if (r && SUCCEEDED(r.As(&t)))
-        {
-            D3D11_TEXTURE2D_DESC d = {};
-            t->GetDesc(&d);
-            w = d.Width;
-            h = d.Height;
-            f = unsigned(d.Format);
-            writes_taa_frame = std::find(g_taa_targets.begin(), g_taa_targets.end(), static_cast<void *>(t.Get())) !=
-                               g_taa_targets.end();
-        }
-    }
-
-    // The composite is the pass that turns the TAA frame into a picture of the
-    // size of the screen. When the game renders below the screen's size that is
-    // the pass that writes a screen-sized target. At full size there is no
-    // size to go by, so it has to write a plain 8-bit picture. Passes that
-    // write HDR targets, or the TAA frame itself, are other things (history,
-    // bloom, depth of field).
-    const bool ldr = f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-                     f == DXGI_FORMAT_B8G8R8A8_UNORM || f == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
-                     f == DXGI_FORMAT_R10G10B10A2_UNORM;
-    D3D11_TEXTURE2D_DESC taa = {};
-    if (g_target)
-        g_target->GetDesc(&taa);
-    const bool upscaling = g_display_w != 0 && taa.Width != 0 && taa.Width < g_display_w;
-    const bool accept = !writes_taa_frame && w != 0 && (upscaling ? w == g_display_w : (w == taa.Width && ldr));
-
-    if (!accept)
-    {
-        ++g_rejected_logged;
-        mb_log("not the composite: pixel shader %p reads the TAA frame at t%d, writes %ux%u format %u (screen %ux%u)",
-               static_cast<void *>(ps), found_slot, w, h, f, g_display_w, g_display_h);
-        return;
-    }
-
-    g_composite_slot[ps] = UINT(found_slot);
-    mb_log("composite candidate: pixel shader %p reads the TAA frame at t%d, writes %ux%u format %u", static_cast<void *>(ps),
-           found_slot, w, h, f);
-    g_composite_armed = true;
-    g_composite_ctx = ctx;
-    g_composite_cur_slot = UINT(found_slot);
-}
-
-//----------------------------------------------------------------------------
 // Events
 
 static bool d3d11_context(command_list *cmd, ID3D11DeviceContext **out)
@@ -996,51 +956,7 @@ static void process(command_list *cmd)
     const bool taa = ps && lookup_taa_ps(ps.Get(), &layout);
     if (taa)
         capture(ctx, layout);
-    else if (ps && g_settings.mode == 1)
-        find_composite(ctx, ps.Get());
     probe_t86(ctx, taa);
-}
-
-// Runs after the DLSS mod's handlers: whatever the composite reads now is what
-// the screen will show.
-static void process_late(command_list *cmd)
-{
-    ID3D11DeviceContext *ctx = nullptr;
-    if (!g_settings.enabled || g_settings.mode != 1 || !d3d11_context(cmd, &ctx))
-        return;
-
-    std::lock_guard<std::mutex> lock(g_state_mutex);
-    if (!g_composite_armed || g_composite_ctx != ctx)
-        return;
-    g_composite_armed = false;
-    g_composite_ctx = nullptr;
-
-    ComPtr<ID3D11ShaderResourceView> srv;
-    ctx->PSGetShaderResources(g_composite_cur_slot, 1, srv.GetAddressOf());
-    if (!srv)
-        return;
-    ComPtr<ID3D11Resource> res;
-    srv->GetResource(res.GetAddressOf());
-    ComPtr<ID3D11Texture2D> tex;
-    if (!res || FAILED(res.As(&tex)))
-        return;
-    D3D11_TEXTURE2D_DESC td = {};
-    tex->GetDesc(&td);
-    D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
-    srv->GetDesc(&sd);
-
-    g_composite_done_frame = g_frame;
-    blur_texture(ctx, tex.Get(), typed_format(sd.Format != DXGI_FORMAT_UNKNOWN ? sd.Format : td.Format));
-    if (++g_stats.composite_blurs && g_stats.composite_logged < 3)
-    {
-        ++g_stats.composite_logged;
-        D3D11_TEXTURE2D_DESC gd = {};
-        if (g_target)
-            g_target->GetDesc(&gd);
-        mb_log("composite blur #%u: texture %ux%u format %u, TAA frame was %ux%u, same texture: %d",
-               g_stats.composite_blurs, td.Width, td.Height, unsigned(td.Format), gd.Width, gd.Height,
-               tex.Get() == g_target.Get());
-    }
 }
 
 // A deferred context can end right after its TAA draw, with no later draw to
@@ -1056,11 +972,6 @@ static void on_close_command_list(command_list *cmd)
         g_pending = false;
         g_pending_ctx = nullptr;
         blur_texture(ctx, g_target.Get(), g_target_view_format);
-    }
-    if (g_composite_armed && g_composite_ctx == ctx)
-    {
-        g_composite_armed = false;
-        g_composite_ctx = nullptr;
     }
 }
 
@@ -1088,32 +999,10 @@ static bool on_dispatch(command_list *cmd, uint32_t, uint32_t, uint32_t)
     return false;
 }
 
-static bool on_draw_late(command_list *cmd, uint32_t, uint32_t, uint32_t, uint32_t)
-{
-    process_late(cmd);
-    return false;
-}
-
-static bool on_draw_indexed_late(command_list *cmd, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
-{
-    process_late(cmd);
-    return false;
-}
-
 static void on_init_device(device *dev)
 {
     if (dev->get_api() == device_api::d3d11)
         mb_log("Direct3D 11 device %p created", reinterpret_cast<void *>(dev->get_native()));
-
-    // Every add-on has registered its events by now. Handlers registered from
-    // here on run after the DLSS mod's, which is what "At composite" needs.
-    static std::atomic<bool> late_registered{false};
-    if (!late_registered.exchange(true))
-    {
-        reshade::register_event<reshade::addon_event::draw>(on_draw_late);
-        reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed_late);
-        mb_log("late handlers registered");
-    }
 }
 
 static void on_destroy_device(device *dev)
@@ -1131,32 +1020,25 @@ static void on_destroy_device(device *dev)
 static void on_init_effect_runtime(effect_runtime *)
 {
     load_settings();
-    mb_log("settings: %s, motion blur %d%% (scale %d%%), longest blur %d%%, %d samples, sky %d, mode %d, debug %d",
+    mb_log("settings: %s, motion blur %d%% (scale %d%%), longest blur %d%%, %d samples, sky %d, debug %d",
            g_settings.enabled ? "on" : "off", int(std::lround(g_settings.strength * 100.0f)),
            int(std::lround(g_settings.scale * 100.0f)),
            int(std::lround(g_settings.limit * 100.0f)), g_settings.samples.load(), g_settings.sky ? 1 : 0,
-           g_settings.mode.load(), g_settings.debug ? 1 : 0);
+           g_settings.debug ? 1 : 0);
 }
 
-static void on_present(effect_runtime *runtime)
+static void on_present(effect_runtime *)
 {
-    uint32_t sw = 0, sh = 0;
-    runtime->get_screenshot_width_and_height(&sw, &sh);
     std::lock_guard<std::mutex> lock(g_state_mutex);
-    g_display_w = sw;
-    g_display_h = sh;
     ++g_frame;
     g_pending = false; // nothing carries over from one frame to the next
     g_pending_ctx = nullptr;
-    g_composite_armed = false;
-    g_composite_ctx = nullptr;
     if (g_frame == 300 || g_frame == 1800 || g_frame % 7200 == 0)
         mb_log("frame %u: %u TAA shaders known, draws seen: %u immediate, %u deferred; TAA draws %u, blurs %u "
-               "(at composite %u), sky constants %s, composite shaders %u; "
+               "sky constants %s; "
                "TAA draw skipped: no render target %u, no motion texture %u, not a 2D texture %u",
                g_frame, g_taa_found, g_stats.draws_immediate, g_stats.draws_deferred, g_stats.taa_draws,
-               g_stats.blurs, g_stats.composite_blurs, g_sky_ok ? "ok" : "missing", unsigned(g_composite_slot.size()),
-               g_stats.no_render_target, g_stats.no_motion, g_stats.not_2d);
+               g_stats.blurs, g_sky_ok ? "ok" : "missing", g_stats.no_render_target, g_stats.no_motion, g_stats.not_2d);
 }
 
 //----------------------------------------------------------------------------
@@ -1218,17 +1100,6 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("The sky has no motion vectors of its own, so its motion is worked out from the camera, "
                           "the way the game's TAA does it.");
 
-    int mode = g_settings.mode;
-    if (ImGui::Combo("Blur point", &mode, "After TAA\0At composite\0"))
-    {
-        g_settings.mode = mode;
-        reshade::set_config_value(nullptr, SECTION, "Mode", mode);
-    }
-    if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("After TAA: right after the game's TAA pass. "
-                          "At composite: on the texture the final composite reads, which is the one to use "
-                          "when the DLSS mod upscales.");
-
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion vectors (debug)", &debug))
     {
@@ -1253,7 +1124,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v5 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v7 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
