@@ -296,24 +296,40 @@ static taa_layout reflect_layout(const void *code, size_t size)
     variable(taa, "MaxViewDepthParams", &l.depth_vec, 8);
     l.sky = ok;
 
-    // The shader's own description did not give every offset (some variants
-    // leave the fields out of it). Each game keeps them at the same place in
-    // every variant: the offsets its DLSS mod reads them from.
+    // The shader's own description did not give every offset. The two games
+    // keep these fields at the offsets their DLSS mods use; which set applies
+    // follows from the size of the PassParams buffer (the rest of it is the
+    // same). Better than no sky at all.
     if (!ok)
     {
         l.fallback = true;
         l.sky = true;
         l.prev_vec = 12;
         l.depth_vec = 7;
+        if (l.pass_bytes == 72 * 16)
+        {
+            l.far_vec = 53;
+            l.view_vec = 68;
+            l.world_vec = 5;
+        }
+        else if (l.pass_bytes > 61 * 16)
+        {
+            l.far_vec = 44;
+            l.view_vec = 57;
+            l.world_vec = 4;
+        }
+        else
+        {
 #ifdef ACMB_IS_ORIGINS
-        l.far_vec = 44;
-        l.view_vec = 57;
-        l.world_vec = 4;
+            l.far_vec = 44;
+            l.view_vec = 57;
+            l.world_vec = 4;
 #else
-        l.far_vec = 53;
-        l.view_vec = 68;
-        l.world_vec = 5;
+            l.far_vec = 53;
+            l.view_vec = 68;
+            l.world_vec = 5;
 #endif
+        }
     }
     return l;
 }
@@ -1065,7 +1081,7 @@ static void draw_window(effect_runtime *)
                           "than Valhalla's for the same setting, so the two are used together.");
 
     int limit = std::clamp(int(std::lround(g_settings.limit * 100.0f)), 1, 3) - 1;
-    if (ImGui::Combo("Longest blur", &limit, "Low (1%)\0Medium (2%)\0High (3%)\0"))
+    if (ImGui::Combo("Longest blur", &limit, "Low\0Medium\0High\0"))
     {
         g_settings.limit = float(limit + 1) / 100.0f;
         reshade::set_config_value(nullptr, SECTION, "MotionBlurLimit", limit + 1);
@@ -1098,7 +1114,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v9 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v9.1 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
