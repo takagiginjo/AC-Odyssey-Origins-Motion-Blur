@@ -63,8 +63,9 @@ static const char *SECTION = "MotionBlur";
 //----------------------------------------------------------------------------
 // Settings
 
-// What each game starts with, and the most its sliders go to. These are the
-// values that looked right in play: past them the blur is too much.
+// The most each game's sliders go to, in percent. These are the values that
+// looked right in play: past them the blur is too much. The overlay and the ini
+// file show them as 0 to 100%, where 100% is this much.
 #ifdef ACMB_IS_ORIGINS
 #define ACMB_MAX_BLUR 100
 #define ACMB_MAX_SCALE 60
@@ -72,8 +73,6 @@ static const char *SECTION = "MotionBlur";
 #define ACMB_MAX_BLUR 70
 #define ACMB_MAX_SCALE 40
 #endif
-#define ACMB_DEFAULT_BLUR ACMB_MAX_BLUR
-#define ACMB_DEFAULT_SCALE ACMB_MAX_SCALE
 #define ACMB_DEFAULT_LIMIT 2
 
 static const int SAMPLES = 16; // taps along each blur
@@ -81,8 +80,8 @@ static const int SAMPLES = 16; // taps along each blur
 struct settings
 {
     std::atomic<bool> enabled{true};
-    std::atomic<float> strength{ACMB_DEFAULT_BLUR / 100.0f}; // shutter, 0..1
-    std::atomic<float> scale{ACMB_DEFAULT_SCALE / 100.0f};   // overall scale, multiplies the shutter
+    std::atomic<float> strength{1.0f}; // 0..1, 1 is the game's top setting
+    std::atomic<float> scale{1.0f};    // 0..1, 1 is the game's top setting; multiplies the strength
     std::atomic<float> limit{ACMB_DEFAULT_LIMIT / 100.0f};   // longest blur, fraction of the screen height
     std::atomic<bool> debug{false};                          // show the decoded motion vectors
 };
@@ -90,15 +89,15 @@ static settings g_settings;
 
 static void load_settings()
 {
-    int enabled = 1, strength = ACMB_DEFAULT_BLUR, scale = ACMB_DEFAULT_SCALE, limit = ACMB_DEFAULT_LIMIT, debug = 0;
+    int enabled = 1, strength = 100, scale = 100, limit = ACMB_DEFAULT_LIMIT, debug = 0;
     reshade::get_config_value(nullptr, SECTION, "Enabled", enabled);
-    reshade::get_config_value(nullptr, SECTION, "MotionBlur", strength);
-    reshade::get_config_value(nullptr, SECTION, "MotionScale", scale);
+    reshade::get_config_value(nullptr, SECTION, "MotionBlurPercent", strength);
+    reshade::get_config_value(nullptr, SECTION, "MotionScalePercent", scale);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
     g_settings.enabled = enabled != 0;
-    g_settings.strength = float(std::clamp(strength, 0, ACMB_MAX_BLUR)) / 100.0f;
-    g_settings.scale = float(std::clamp(scale, 10, ACMB_MAX_SCALE)) / 100.0f;
+    g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
+    g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 15)) / 100.0f;
     g_settings.debug = debug != 0;
 }
@@ -822,7 +821,9 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     if (!tex || !g_motion)
         return;
     const bool debug = g_settings.debug;
-    const float strength = g_settings.strength * g_settings.scale;
+    // The shutter: the two sliders, each a share of the game's top setting.
+    const float strength =
+        (g_settings.strength * (ACMB_MAX_BLUR / 100.0f)) * (g_settings.scale * (ACMB_MAX_SCALE / 100.0f));
     if (strength <= 0.0f && !debug)
         return;
 
@@ -1060,20 +1061,20 @@ static void draw_window(effect_runtime *)
     }
 
     int blur = int(std::lround(g_settings.strength * 100.0f));
-    if (ImGui::SliderInt("Motion blur", &blur, 0, ACMB_MAX_BLUR, "%d%%"))
+    if (ImGui::SliderInt("Motion blur", &blur, 0, 100, "%d%%"))
     {
         g_settings.strength = float(blur) / 100.0f;
-        reshade::set_config_value(nullptr, SECTION, "MotionBlur", blur);
+        reshade::set_config_value(nullptr, SECTION, "MotionBlurPercent", blur);
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Blurs along the game's motion vectors, on the finished frame before the HUD. "
-                          "0 switches it off. The top of the slider is the most this game looks right with.");
+                          "0 switches it off, 100%% is the most this game looks right with.");
 
     int scale = int(std::lround(g_settings.scale * 100.0f));
-    if (ImGui::SliderInt("Overall scale", &scale, 10, ACMB_MAX_SCALE, "%d%%"))
+    if (ImGui::SliderInt("Overall scale", &scale, 10, 100, "%d%%"))
     {
         g_settings.scale = float(scale) / 100.0f;
-        reshade::set_config_value(nullptr, SECTION, "MotionScale", scale);
+        reshade::set_config_value(nullptr, SECTION, "MotionScalePercent", scale);
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Multiplies the Motion blur slider. These games' motion vectors give a stronger blur "
@@ -1113,7 +1114,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v8.1 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v8.2 loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);
