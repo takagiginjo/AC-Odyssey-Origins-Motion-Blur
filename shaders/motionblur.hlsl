@@ -114,6 +114,21 @@ bool sky_motion(float2 uv, out float2 m)
     return true;
 }
 
+// The game's sky test on one depth sample, for the taps of a blur.
+float sky_threshold()
+{
+    float4 d = cb6[int(layout1.x)];
+    return (d.x - d.y) / (d.z - d.w);
+}
+
+bool tap_is_sky(float2 tap_uv, float threshold)
+{
+    uint dw, dh;
+    depth_tex.GetDimensions(dw, dh);
+    int2 q = clamp(int2(tap_uv * float2(dw, dh)), int2(0, 0), int2(int(dw) - 1, int(dh) - 1));
+    return depth_tex.Load(int3(q, 0)).x >= threshold;
+}
+
 // Interleaved gradient noise: spreads the taps so a few of them don't band.
 float noise(uint2 p, float f)
 {
@@ -187,14 +202,27 @@ void main(uint3 id : SV_DispatchThreadID)
 
     int n = clamp(int(samples), 2, 32);
     float jitter = noise(id.xy, frame) - 0.5;
+    float threshold = sky_detect > 0.5 ? sky_threshold() : 0.0;
     float3 sum = float3(0.0, 0.0, 0.0);
+    float weight = 0.0;
     [loop]
     for (int i = 0; i < n; ++i)
     {
         // From half a blur behind to half ahead, each tap moved a little by
         // the noise inside its own slot.
         float t = (float(i) + 0.5 + jitter) / float(n) - 0.5;
-        sum += source.SampleLevel(linear_clamp, uv + v * t, 0.0).rgb;
+        float2 tap_uv = uv + v * t;
+
+        // Sky and land do not blur into each other: a tap across the horizon
+        // would drag the mountains into the sky, or the sky into the mountains,
+        // as a ghost.
+        float w = 1.0;
+        if (sky_detect > 0.5 && tap_is_sky(tap_uv, threshold) != is_sky)
+            w = 0.0;
+
+        sum += source.SampleLevel(linear_clamp, tap_uv, 0.0).rgb * w;
+        weight += w;
     }
-    target[id.xy] = float4(sum / float(n), here.a);
+    float3 color = weight > 0.0 ? sum / weight : here.rgb;
+    target[id.xy] = float4(color, here.a);
 }
