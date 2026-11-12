@@ -24,9 +24,9 @@ cbuffer constants : register(b0)
     float samples;       // taps along the blur
     float frame;         // changes every frame, moves the noise
     float debug;         // 1 = show the motion vectors instead of the image
-    float sky_enabled;   // 1 = blur the sky too
+    float sky_enabled;   // 1 = blur the sky with the camera's motion
     float sky_deadzone;  // sky motion below this many pixels is camera jitter, not motion
-    float padding;
+    float sky_detect;    // 1 = the sky constants are there, so sky pixels can be found
     // Where things are in the constant buffers, in float4s. They differ between
     // the games, so the add-on reads them from the TAA shader's own layout.
     float4 layout0;      // zFrontBackValue, RevProjParams (ClipXYZToViewPos), viewToWorld, worldViewProjPrevFrame
@@ -138,14 +138,16 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 m;
     bool valid = decode_motion(mp, m);
     bool is_sky = false;
-    if (sky_enabled > 0.5)
+    if (sky_detect > 0.5)
     {
         float2 sm;
         if (sky_motion(uv, sm))
         {
-            m = sm;
-            valid = true;
+            // The motion texture holds nothing useful for the sky. Use the
+            // camera's motion, or none at all.
             is_sky = true;
+            valid = sky_enabled > 0.5;
+            m = valid ? sm : float2(0.0, 0.0);
         }
     }
     float4 here = source[id.xy];
