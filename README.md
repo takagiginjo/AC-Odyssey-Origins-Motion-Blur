@@ -1,5 +1,8 @@
 # Motion blur for Assassin's Creed Odyssey and Origins
 
+> **Status: Stable — tested in-game by the maintainer.** Use the tested build; development snapshots and experimental revisions may require separate validation.
+
+
 A ReShade add-on that adds camera and object motion blur to the finished frame
 before the HUD is drawn, next to the DLSS mod. It uses the game's own motion
 vectors, and works out the sky's motion from the camera the way the game's TAA
