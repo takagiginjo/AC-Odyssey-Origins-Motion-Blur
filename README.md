@@ -41,7 +41,7 @@ The log, `00-ACOdyssey-MotionBlur.log`, is written next to the add-on.
 
 ## Build from source
 
-Run the Build workflow in GitHub Actions. It uses Visual Studio 2022, ReShade v6.8.0 and the matching ImGui revision, and uploads the compiled `.addon64` files. The shader-disassembly workflow is for research, not installation.
+Run the Build workflow in GitHub Actions. It uses Visual Studio 2022, ReShade v6.8.0 and the matching ImGui revision, and uploads the compiled `.addon64` files.
 
 ## Troubleshooting
 
