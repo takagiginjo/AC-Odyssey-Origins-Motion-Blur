@@ -21,7 +21,7 @@ cbuffer constants : register(b0)
 {
     float strength;      // shutter: the part of a frame's motion that is blurred, 0 to 1
     float max_length;    // longest blur, as a fraction of the screen height
-    float samples;       // taps along the blur
+    float samples;       // reserved ABI slot (32 fixed taps)
     float frame;         // changes every frame, moves the noise
     float debug;         // 1 = show the motion vectors instead of the image
     float sky_enabled;   // 1 = blur the sky with the camera's motion
@@ -30,7 +30,7 @@ cbuffer constants : register(b0)
     // Where things are in the constant buffers, in float4s. They differ between
     // the games, so the add-on reads them from the TAA shader's own layout.
     float4 layout0;      // zFrontBackValue, RevProjParams (ClipXYZToViewPos), viewToWorld, worldViewProjPrevFrame
-    float4 layout1;      // MaxViewDepthParams
+    float4 layout1;      // MaxViewDepthParams index, rejection, reserved, depth available
 };
 
 cbuffer pass_params : register(b1)
@@ -169,7 +169,7 @@ void main(uint3 id : SV_DispatchThreadID)
         len *= keep;
     }
 
-    float cap=max_length*clamp(layout1.z,.25,4.0);
+    float cap=max_length;
     float limit = len > cap ? cap / len : 1.0;
     v *= limit;
     len *= limit;
@@ -183,8 +183,7 @@ void main(uint3 id : SV_DispatchThreadID)
 
     // Unified centered shutter, with silhouette-aware color sampling.
     float2 size=float2(width,height);
-    float span=len*height;
-    int n=clamp((int)ceil(span/1.5),8,clamp((int)samples,8,64));
+    const int n=32;
     float jitter=noise(id.xy,0)-0.5;
     float reject=saturate(layout1.y);
     float z=hasDepth?depth_at(uv,uint2(dw,dh)):0;

@@ -34,10 +34,11 @@ under `[MotionBlur]`:
 | `Enabled` | 0 or 1 |
 | `MotionBlurPercent` | 0 to 100, where 100 is the most this game looks right with |
 | `MotionScalePercent` | 10 to 100, the same way; multiplies `MotionBlurPercent` |
-| `MotionBlurLimit` | 1, 2 or 3: Low, Medium or High (starts at 2) |
+| `MaximumBlurLength` | 25–1200, hundredths of a percent of screen height (UI: 0.25–12.00%) |
+| `Rejection` | 0–100% |
 | `Debug` | 1 shows the decoded motion vectors |
 
-Sky velocity is reconstructed from camera constants when available. v9.2 uses one centered shutter for sky and land, with hard sky/geometry rejection when rejection is enabled and masked bilinear sampling at silhouettes. New live controls: Samples (8–64), Rejection (0–100), LengthMultiplier (25–400%). Start at 32 samples, 50% rejection, 100% length. Native TAA capture remains required; this is not a new TAA implementation. v9.2 compilation and gameplay require validation. The previous version is preserved in known-good/pre-vector-upgrade.
+Sky velocity is reconstructed from camera constants when available. v9.2 uses one centered shutter for sky and land, with hard sky/geometry rejection when rejection is enabled and masked bilinear sampling at silhouettes. v9.3 fixes the sampling count at 32 taps for pixels requiring blur and combines the old length preset and multiplier into a single Maximum blur length slider. Existing length settings migrate automatically unless the new key is present. Start at 2–3% maximum blur length and 50–75% rejection. Native TAA capture remains required; this is not a new TAA implementation. v9.3 compilation and gameplay require validation. The previous version is preserved in known-good/pre-vector-upgrade.
 
 The log, `00-ACOdyssey-MotionBlur.log`, is written next to the add-on.
 

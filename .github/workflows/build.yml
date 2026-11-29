@@ -35,6 +35,6 @@ jobs:
       - name: Upload the add-ons
         uses: actions/upload-artifact@v4
         with:
-          name: AC-Origins-Odyssey-VectorMotionBlur-v9.2
+          name: AC-Origins-Odyssey-VectorMotionBlur-v9.3
           path: build/Release/*.addon64
           if-no-files-found: error
