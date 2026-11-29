@@ -1070,7 +1070,7 @@ static void draw_window(effect_runtime *)
     }
 
     int blur = int(std::lround(g_settings.strength * 100.0f));
-    if (ImGui::SliderInt("Motion blur", &blur, 0, 100, "%d%%"))
+    if (ImGui::SliderInt("Motion blur intensity", &blur, 0, 100, "%d%%"))
     {
         g_settings.strength = float(blur) / 100.0f;
         reshade::set_config_value(nullptr, SECTION, "MotionBlurPercent", blur);
@@ -1137,7 +1137,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         reshade::register_event<reshade::addon_event::close_command_list>(on_close_command_list);
         reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effect_runtime);
         reshade::register_event<reshade::addon_event::reshade_present>(on_present);
-        reshade::register_overlay("Motion Blur", draw_window);
+        reshade::register_overlay("Vector Motion Blur", draw_window);
         break;
     case DLL_PROCESS_DETACH:
         reshade::unregister_addon(module);
