@@ -1,4 +1,6 @@
-# Motion blur for Assassin's Creed Odyssey and Origins
+# Assassin's Creed Origins / Odyssey — VectorShutter™ Motion Blur
+
+**VectorShutter** is our cross-game family of centered velocity-based camera and per-object motion blur shaders. Each port retains game-specific velocity decoding and integration. See the [reference library](https://github.com/takagiginjo/Shader-References) for lineage.
 
 > **Status: Stable — tested in-game by the maintainer.** Use the tested build; development snapshots and experimental revisions may require separate validation.
 
