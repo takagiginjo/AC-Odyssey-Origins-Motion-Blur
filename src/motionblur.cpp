@@ -83,7 +83,6 @@ struct settings
     std::atomic<float> strength{1.0f}; // 0..1, 1 is the game's top setting
     std::atomic<float> scale{1.0f};    // 0..1, 1 is the game's top setting; multiplies the strength
     std::atomic<float> limit{ACMB_DEFAULT_LIMIT / 100.0f};   // longest blur, fraction of the screen height: 1, 2 or 3%
-    std::atomic<int> rejection{50};
     std::atomic<bool> debug{false};                          // show the decoded motion vectors
 };
 static settings g_settings;
@@ -101,10 +100,8 @@ static void load_settings()
     g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 3)) / 100.0f;
     g_settings.debug = debug != 0;
-    int rejection=50,length=100;
-    reshade::get_config_value(nullptr,SECTION,"Rejection",rejection);
+    int length=100;
     reshade::get_config_value(nullptr,SECTION,"LengthMultiplier",length);
-    g_settings.rejection=std::clamp(rejection,0,100);
     // Migrate the old preset * multiplier into hundredths of a screen-height percent.
     int cap=std::clamp(limit,1,3)*std::clamp(length,25,400);
     reshade::get_config_value(nullptr,SECTION,"MaximumBlurLength",cap);
@@ -865,7 +862,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                  float(g_layout.world_vec),
                                  float(g_layout.prev_vec),
                                  float(g_layout.depth_vec),
-                                 g_settings.rejection.load()*.01f,
+                                 0.0f,
                                  1.0f,
                                  g_depth ? 1.0f : 0.0f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
@@ -1098,8 +1095,6 @@ static void draw_window(effect_runtime *)
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Maximum full shutter streak, as a percentage of screen height. Higher values allow longer streaks.");
-    int rejection=g_settings.rejection.load();
-    if(ImGui::SliderInt("Motion / depth rejection",&rejection,0,100,"%d%%")){g_settings.rejection=rejection;reshade::set_config_value(nullptr,SECTION,"Rejection",rejection);}
     ImGui::TextDisabled("32 samples (fixed)");
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion vectors (debug)", &debug))
@@ -1125,7 +1120,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v9.3 Vector Motion Blur loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v9.4 Vector Motion Blur loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);

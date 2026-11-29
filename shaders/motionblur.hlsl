@@ -185,7 +185,7 @@ void main(uint3 id : SV_DispatchThreadID)
     float2 size=float2(width,height);
     const int n=32;
     float jitter=noise(id.xy,0)-0.5;
-    float reject=saturate(layout1.y);
+    const float reject=0.0;
     float z=hasDepth?depth_at(uv,uint2(dw,dh)):0;
     float3 sum=0;float total=0,nominal=0;
     [loop] for(int i=0;i<n;++i){
