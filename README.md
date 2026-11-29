@@ -37,7 +37,7 @@ under `[MotionBlur]`:
 | `MotionBlurLimit` | 1, 2 or 3: Low, Medium or High (starts at 2) |
 | `Debug` | 1 shows the decoded motion vectors |
 
-The sky is always blurred, with the motion the camera gives it.
+Sky velocity is reconstructed from camera constants when available. v9.2 uses one centered shutter for sky and land, with hard sky/geometry rejection when rejection is enabled and masked bilinear sampling at silhouettes. New live controls: Samples (8–64), Rejection (0–100), LengthMultiplier (25–400%). Start at 32 samples, 50% rejection, 100% length. Native TAA capture remains required; this is not a new TAA implementation. v9.2 compilation and gameplay require validation. The previous version is preserved in known-good/pre-vector-upgrade.
 
 The log, `00-ACOdyssey-MotionBlur.log`, is written next to the add-on.
 

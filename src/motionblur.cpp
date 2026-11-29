@@ -75,7 +75,7 @@ static const char *SECTION = "MotionBlur";
 #endif
 #define ACMB_DEFAULT_LIMIT 2
 
-static const int SAMPLES = 16; // taps along each blur
+// Adaptive sample ceiling is configurable.
 
 struct settings
 {
@@ -83,6 +83,7 @@ struct settings
     std::atomic<float> strength{1.0f}; // 0..1, 1 is the game's top setting
     std::atomic<float> scale{1.0f};    // 0..1, 1 is the game's top setting; multiplies the strength
     std::atomic<float> limit{ACMB_DEFAULT_LIMIT / 100.0f};   // longest blur, fraction of the screen height: 1, 2 or 3%
+    std::atomic<int> samples{32}, rejection{50}, length_multiplier{100};
     std::atomic<bool> debug{false};                          // show the decoded motion vectors
 };
 static settings g_settings;
@@ -100,6 +101,13 @@ static void load_settings()
     g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
     g_settings.limit = float(std::clamp(limit, 1, 3)) / 100.0f;
     g_settings.debug = debug != 0;
+    int samples=32,rejection=50,length=100;
+    reshade::get_config_value(nullptr,SECTION,"Samples",samples);
+    reshade::get_config_value(nullptr,SECTION,"Rejection",rejection);
+    reshade::get_config_value(nullptr,SECTION,"LengthMultiplier",length);
+    g_settings.samples=std::clamp(samples,8,64);
+    g_settings.rejection=std::clamp(rejection,0,100);
+    g_settings.length_multiplier=std::clamp(length,25,400);
 }
 
 //----------------------------------------------------------------------------
@@ -845,7 +853,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[16] = {strength,
                                  g_settings.limit.load(),
-                                 float(SAMPLES),
+                                 float(g_settings.samples.load()),
                                  float(g_frame % 64),
                                  debug ? 1.0f : 0.0f,
                                  sky ? 1.0f : 0.0f,
@@ -856,9 +864,9 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                  float(g_layout.world_vec),
                                  float(g_layout.prev_vec),
                                  float(g_layout.depth_vec),
-                                 0.0f,
-                                 0.0f,
-                                 0.0f};
+                                 g_settings.rejection.load()*.01f,
+                                 g_settings.length_multiplier.load()*.01f,
+                                 g_depth ? 1.0f : 0.0f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
     {
@@ -884,7 +892,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
 
     ctx->CopyResource(g_src.Get(), tex);
 
-    ID3D11ShaderResourceView *srvs[3] = {g_src_srv.Get(), g_motion.Get(), sky ? g_depth.Get() : nullptr};
+    ID3D11ShaderResourceView *srvs[3] = {g_src_srv.Get(), g_motion.Get(), g_depth.Get()};
     ID3D11UnorderedAccessView *uav = g_dst_uav.Get();
     ID3D11Buffer *cbs[4] = {g_cb.Get(), sky ? g_ccopy[0].Get() : nullptr, sky ? g_ccopy[1].Get() : nullptr,
                             sky ? g_ccopy[2].Get() : nullptr};
@@ -1090,6 +1098,10 @@ static void draw_window(effect_runtime *)
         ImGui::SetTooltip("The longest streak a fast camera turn can make, as a share of the screen height. "
                           "Higher settings smear more.");
 
+    int samples=g_settings.samples.load(), rejection=g_settings.rejection.load(), length=g_settings.length_multiplier.load();
+    if(ImGui::SliderInt("Samples (adaptive maximum)",&samples,8,64)){g_settings.samples=samples;reshade::set_config_value(nullptr,SECTION,"Samples",samples);}
+    if(ImGui::SliderInt("Motion / depth rejection",&rejection,0,100,"%d%%")){g_settings.rejection=rejection;reshade::set_config_value(nullptr,SECTION,"Rejection",rejection);}
+    if(ImGui::SliderInt("Length multiplier",&length,25,400,"%d%%")){g_settings.length_multiplier=length;reshade::set_config_value(nullptr,SECTION,"LengthMultiplier",length);}
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion vectors (debug)", &debug))
     {
@@ -1114,7 +1126,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
         if (!reshade::register_addon(module))
             return FALSE;
         open_log(module);
-        mb_log("Motion Blur (%s) v9.1 loaded", ACMB_GAME);
+        mb_log("Motion Blur (%s) v9.2 Vector Motion Blur loaded", ACMB_GAME);
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::destroy_device>(on_destroy_device);
         reshade::register_event<reshade::addon_event::init_pipeline>(on_init_pipeline);

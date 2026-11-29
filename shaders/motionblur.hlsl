@@ -1,4 +1,4 @@
-// Motion blur for Assassin's Creed Origins / Odyssey (Direct3D 11).
+// Vector Motion Blur for Assassin's Creed Origins / Odyssey (Direct3D 11).
 //
 // Runs on the finished frame, before the HUD is drawn. Each pixel is averaged
 // along its own motion vector.
@@ -64,7 +64,8 @@ bool decode_motion(int2 p, out float2 m)
     float2 v = clamp(float2(x, y) * 0.000489 - 1.0, -1.0, 1.0);
     float2 v2 = v * v;
     m = 0.2 * sign(v) * v2 * v2;
-    return any(q != 0u);
+    if (!any(q != 0u)) { m = 0; return false; }
+    return true;
 }
 
 // The game's sky test and sky reprojection. Returns false for anything that
@@ -78,20 +79,11 @@ bool sky_motion(float2 uv, out float2 m)
     depth_tex.GetDimensions(dw, dh);
     int2 dmax = int2(int(dw) - 1, int(dh) - 1);
     int2 dp = clamp(int2(uv * float2(dw, dh)), int2(0, 0), dmax);
-    float nearest = 1.0e30;
-    [unroll]
-    for (int y = -1; y <= 1; ++y)
-    {
-        [unroll]
-        for (int x = -1; x <= 1; ++x)
-        {
-            int2 q = clamp(dp + int2(x, y), int2(0, 0), dmax);
-            nearest = min(nearest, depth_tex.Load(int3(q, 0)).x);
-        }
-    }
+    float nearest = depth_tex.Load(int3(dp,0)).x;
     int i_far = int(layout0.x), i_view = int(layout0.y), i_world = int(layout0.z), i_prev = int(layout0.w);
     int i_depth = int(layout1.x);
     float4 dp_ = cb6[i_depth];
+    if (abs(dp_.z-dp_.w)<1e-8) return false;
     float threshold = (dp_.x - dp_.y) / (dp_.z - dp_.w);
     if (!(nearest >= threshold))
         return false;
@@ -111,7 +103,21 @@ bool sky_motion(float2 uv, out float2 m)
         return false;
     float2 prev_uv = (prev.xy / prev.w) * float2(0.5, -0.5) + 0.5;
     m = uv - prev_uv;
-    return true;
+    return all(isfinite(m));
+}
+float depth_at(float2 uv,uint2 dim){
+    return depth_tex.Load(int3(clamp(int2(uv*float2(dim)),int2(0,0),int2(dim)-1),0)).x;
+}
+// Point classification for both center and taps. Use the native threshold;
+// avoid the old 3x3 erosion of sky coverage near mountain silhouettes.
+bool motion_at(float2 uv,uint2 ms,uint2 ds,out float2 m,out bool sky){
+    int2 p=clamp(int2(uv*float2(ms)),int2(0,0),int2(ms)-1);
+    bool valid=decode_motion(p,m);sky=false;
+    if(sky_detect>.5){
+        float2 sm;
+        if(sky_motion(uv,sm)){sky=true;m=sky_enabled>.5?sm:float2(0,0);valid=sky_enabled>.5;}
+    }
+    return valid&&all(isfinite(m));
 }
 
 // Interleaved gradient noise: spreads the taps so a few of them don't band.
@@ -133,23 +139,12 @@ void main(uint3 id : SV_DispatchThreadID)
     uint mw, mh;
     motion.GetDimensions(mw, mh);
     float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
-    int2 mp = int2(min(uint2(uv * float2(mw, mh)), uint2(mw - 1, mh - 1)));
-
-    float2 m;
-    bool valid = decode_motion(mp, m);
-    bool is_sky = false;
-    if (sky_detect > 0.5)
-    {
-        float2 sm;
-        if (sky_motion(uv, sm))
-        {
-            // The motion texture holds nothing useful for the sky. Use the
-            // camera's motion, or none at all.
-            is_sky = true;
-            valid = sky_enabled > 0.5;
-            m = valid ? sm : float2(0.0, 0.0);
-        }
-    }
+    uint dw=0,dh=0;
+    if(layout1.w>.5)depth_tex.GetDimensions(dw,dh);
+    bool hasDepth=dw>0&&dh>0;
+    float2 m;bool is_sky;
+    bool valid=motion_at(uv,uint2(mw,mh),uint2(dw,dh),m,is_sky);
+    if(!valid)m=0;
     float4 here = source[id.xy];
 
     if (debug > 0.5)
@@ -174,7 +169,8 @@ void main(uint3 id : SV_DispatchThreadID)
         len *= keep;
     }
 
-    float limit = len > max_length ? max_length / len : 1.0;
+    float cap=max_length*clamp(layout1.z,.25,4.0);
+    float limit = len > cap ? cap / len : 1.0;
     v *= limit;
     len *= limit;
 
@@ -185,17 +181,62 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    int n = clamp(int(samples), 2, 32);
-    float jitter = noise(id.xy, frame) - 0.5;
-    float3 sum = float3(0.0, 0.0, 0.0);
-    [loop]
-    for (int i = 0; i < n; ++i)
-    {
-        // From half a blur behind to half ahead, each tap moved a little by
-        // the noise inside its own slot.
-        float t = (float(i) + 0.5 + jitter) / float(n) - 0.5;
-        sum += source.SampleLevel(linear_clamp, uv + v * t, 0.0).rgb;
+    // Unified centered shutter, with silhouette-aware color sampling.
+    float2 size=float2(width,height);
+    float span=len*height;
+    int n=clamp((int)ceil(span/1.5),8,clamp((int)samples,8,64));
+    float jitter=noise(id.xy,0)-0.5;
+    float reject=saturate(layout1.y);
+    float z=hasDepth?depth_at(uv,uint2(dw,dh)):0;
+    float3 sum=0;float total=0,nominal=0;
+    [loop] for(int i=0;i<n;++i){
+        float t=(float(i)+.5+jitter)/n-.5;
+        float2 tap=uv+v*t;
+        if(any(tap<0)||any(tap>1))continue;
+        float shutter=lerp(1.0,.55+.45*cos(3.14159265*t),reject);
+        float boundary=0;
+        if(reject>0){
+            float2 tv;bool tapSky;
+            bool tapValid=motion_at(tap,uint2(mw,mh),uint2(dw,dh),tv,tapSky);
+            if(sky_detect>.5&&tapSky!=is_sky)continue;
+            if(tapValid){
+                float2 a=m*size,b=tv*size;
+                float mismatch=length(a-b)/max(2.0,max(length(a),length(b)));
+                boundary=.85*smoothstep(.30,.95,mismatch);
+            }else boundary=.8;
+            if(hasDepth){
+                float d=depth_at(tap,uint2(dw,dh));
+                float edge=abs(d-z)/max(1e-4,max(abs(d),abs(z)));
+                boundary=max(boundary,.75*smoothstep(.08,.45,edge));
+            }
+        }
+        // Validate every bilinear footprint at a sky/land boundary, not only
+        // the tap center: otherwise linear filtering can reintroduce bleeding.
+        float3 color=source.SampleLevel(linear_clamp,tap,0).rgb;
+        if(reject>0&&sky_detect>.5){
+            float2 q=tap*size-.5;int2 b=int2(floor(q));float2 f=frac(q);
+            float3 clean=0;float accepted=0;
+            [unroll]for(int y=0;y<2;++y)[unroll]for(int x=0;x<2;++x){
+                int2 p=clamp(b+int2(x,y),int2(0,0),int2(width,height)-1);
+                float2 puv=(float2(p)+.5)/size;
+                float d=depth_at(puv,uint2(dw,dh));
+                float4 dp_=cb6[(int)layout1.x];
+                bool ps=(d >= (dp_.x-dp_.y)/(dp_.z-dp_.w));
+                float k=(x?f.x:1-f.x)*(y?f.y:1-f.y);
+                if(ps==is_sky){clean+=source.Load(int3(p,0)).rgb*k;accepted+=k;}
+            }
+            if(accepted<1e-5)continue;
+            color=clean/accepted;
+        }
+        float keep=1-saturate(boundary);
+        float weight=shutter*lerp(1,max(.005,keep*keep),reject);
+        int2 pt=clamp(int2(tap*size),int2(0,0),int2(width,height)-1);
+        float3 point=source.Load(int3(pt,0)).rgb;
+        // At a sky boundary retain the masked bilinear result.
+        if(sky_detect<.5)color=lerp(color,point,reject*smoothstep(.15,.65,boundary));
+        sum+=color*weight;total+=weight;nominal+=shutter;
     }
-    float3 color = sum / float(n);
-    target[id.xy] = float4(color, here.a);
+    float coverage=lerp(1,saturate(total/max(1e-5,nominal*.30)),reject);
+    float3 color=total>1e-5?lerp(here.rgb,sum/total,coverage):here.rgb;
+    target[id.xy]=float4(color,here.a);
 }
