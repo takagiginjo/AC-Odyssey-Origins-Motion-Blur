@@ -230,9 +230,9 @@ void main(uint3 id : SV_DispatchThreadID)
         float keep=1-saturate(boundary);
         float weight=shutter*lerp(1,max(.005,keep*keep),reject);
         int2 pt=clamp(int2(tap*size),int2(0,0),int2(width,height)-1);
-        float3 point=source.Load(int3(pt,0)).rgb;
+        float3 pointColor=source.Load(int3(pt,0)).rgb;
         // At a sky boundary retain the masked bilinear result.
-        if(sky_detect<.5)color=lerp(color,point,reject*smoothstep(.15,.65,boundary));
+        if(sky_detect<.5)color=lerp(color,pointColor,reject*smoothstep(.15,.65,boundary));
         sum+=color*weight;total+=weight;nominal+=shutter;
     }
     float coverage=lerp(1,saturate(total/max(1e-5,nominal*.30)),reject);
