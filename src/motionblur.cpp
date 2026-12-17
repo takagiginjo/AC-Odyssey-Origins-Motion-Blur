@@ -80,6 +80,7 @@ static const char *SECTION = "MotionBlur";
 struct settings
 {
     std::atomic<bool> enabled{true};
+    std::atomic<int> quality{0}, ca{0};
     std::atomic<float> strength{1.0f}; // 0..1, 1 is the game's top setting
     std::atomic<float> scale{1.0f};    // 0..1, 1 is the game's top setting; multiplies the strength
     std::atomic<float> limit{ACMB_DEFAULT_LIMIT / 100.0f};   // longest blur, fraction of the screen height: 1, 2 or 3%
@@ -95,6 +96,11 @@ static void load_settings()
     reshade::get_config_value(nullptr, SECTION, "MotionScalePercent", scale);
     reshade::get_config_value(nullptr, SECTION, "MotionBlurLimit", limit);
     reshade::get_config_value(nullptr, SECTION, "Debug", debug);
+    int quality=0,ca=0;
+    reshade::get_config_value(nullptr, SECTION, "MotionBlurQuality", quality);
+    reshade::get_config_value(nullptr, SECTION, "ChromaticAberration", ca);
+    g_settings.quality=std::clamp(quality,0,1);
+    g_settings.ca=std::clamp(ca,0,100);
     g_settings.enabled = enabled != 0;
     g_settings.strength = float(std::clamp(strength, 0, 100)) / 100.0f;
     g_settings.scale = float(std::clamp(scale, 10, 100)) / 100.0f;
@@ -830,7 +836,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // The shutter: the two sliders, each a share of the game's top setting.
     const float strength =
         (g_settings.strength * (ACMB_MAX_BLUR / 100.0f)) * (g_settings.scale * (ACMB_MAX_SCALE / 100.0f));
-    if (strength <= 0.0f && !debug)
+    if (strength <= 0.0f && !debug && g_settings.ca.load()==0)
         return;
 
     ComPtr<ID3D11Device> dev;
@@ -851,7 +857,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
     // Constants first, so that nothing is saved before a failure could leave.
     const float constants[16] = {strength,
                                  g_settings.limit.load(),
-                                 32.0f,
+                                 g_settings.quality.load()?16.0f:8.0f,
                                  float(g_frame % 64),
                                  debug ? 1.0f : 0.0f,
                                  sky ? 1.0f : 0.0f,
@@ -863,7 +869,7 @@ static void blur_texture(ID3D11DeviceContext *ctx, ID3D11Texture2D *tex, DXGI_FO
                                  float(g_layout.prev_vec),
                                  float(g_layout.depth_vec),
                                  0.0f,
-                                 1.0f,
+                                 float(g_settings.ca.load())/100.0f,
                                  g_depth ? 1.0f : 0.0f};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     if (FAILED(ctx->Map(g_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)))
@@ -1095,7 +1101,15 @@ static void draw_window(effect_runtime *)
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Maximum full shutter streak, as a percentage of screen height. Higher values allow longer streaks.");
-    ImGui::TextDisabled("32 samples (fixed)");
+    int quality=g_settings.quality.load(),ca=g_settings.ca.load();
+    if(ImGui::Combo("Motion blur quality",&quality,"Performance (8)\0Quality (16)\0")){
+        g_settings.quality=quality;
+        reshade::set_config_value(nullptr,SECTION,"MotionBlurQuality",quality);
+    }
+    if(ImGui::SliderInt("Chromatic aberration",&ca,0,100,"%d%%")){
+        g_settings.ca=ca;
+        reshade::set_config_value(nullptr,SECTION,"ChromaticAberration",ca);
+    }
     bool debug = g_settings.debug;
     if (ImGui::Checkbox("Show motion vectors (debug)", &debug))
     {
