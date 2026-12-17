@@ -108,7 +108,7 @@ bool sky_motion(float2 uv, out float2 m)
 float3 disperse(float2 uv,float3 center){
     if(layout1.z<=0.0)return center;
     float2 r=uv-0.5;
-    float2 o=r*dot(r,r)*(0.012*layout1.z);
+    float2 o=r*dot(r,r)*(0.006*layout1.z);
     center.r=source.SampleLevel(linear_clamp,saturate(uv+o),0).r;
     center.b=source.SampleLevel(linear_clamp,saturate(uv-o),0).b;
     return center;
@@ -241,9 +241,11 @@ void main(uint3 id : SV_DispatchThreadID)
         float3 pointColor=source.Load(int3(pt,0)).rgb;
         // At a sky boundary retain the masked bilinear result.
         if(sky_detect<.5)color=lerp(color,pointColor,reject*smoothstep(.15,.65,boundary));
-        sum+=color*weight;total+=weight;nominal+=shutter;
+        // Disperse each accepted shutter tap, never the sharp frame after accumulation.
+        sum+=disperse(tap,color)*weight;total+=weight;nominal+=shutter;
     }
     float coverage=lerp(1,saturate(total/max(1e-5,nominal*.30)),reject);
-    float3 color=total>1e-5?lerp(here.rgb,sum/total,coverage):here.rgb;
-    target[id.xy]=float4(max(0.0,color+disperse(uv,here.rgb)-here.rgb),here.a);
+    float3 center=disperse(uv,here.rgb);
+    float3 color=total>1e-5?lerp(center,sum/total,coverage):center;
+    target[id.xy]=float4(max(0.0,color),here.a);
 }
