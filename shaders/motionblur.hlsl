@@ -21,7 +21,7 @@ cbuffer constants : register(b0)
 {
     float strength;      // shutter: the part of a frame's motion that is blurred, 0 to 1
     float max_length;    // longest blur, as a fraction of the screen height
-    float samples;       // reserved ABI slot (32 fixed taps)
+    float samples;       // 8 or 16 taps
     float frame;         // changes every frame, moves the noise
     float debug;         // 1 = show the motion vectors instead of the image
     float sky_enabled;   // 1 = blur the sky with the camera's motion
@@ -30,7 +30,7 @@ cbuffer constants : register(b0)
     // Where things are in the constant buffers, in float4s. They differ between
     // the games, so the add-on reads them from the TAA shader's own layout.
     float4 layout0;      // zFrontBackValue, RevProjParams (ClipXYZToViewPos), viewToWorld, worldViewProjPrevFrame
-    float4 layout1;      // MaxViewDepthParams index, rejection, reserved, depth available
+    float4 layout1;      // MaxViewDepthParams index, rejection, CA intensity, depth available
 };
 
 cbuffer pass_params : register(b1)
@@ -105,6 +105,14 @@ bool sky_motion(float2 uv, out float2 m)
     m = uv - prev_uv;
     return all(isfinite(m));
 }
+float3 disperse(float2 uv,float3 center){
+    if(layout1.z<=0.0)return center;
+    float2 r=uv-0.5;
+    float2 o=r*dot(r,r)*(0.003*layout1.z);
+    center.r=source.SampleLevel(linear_clamp,saturate(uv+o),0).r;
+    center.b=source.SampleLevel(linear_clamp,saturate(uv-o),0).b;
+    return center;
+}
 float depth_at(float2 uv,uint2 dim){
     return depth_tex.Load(int3(clamp(int2(uv*float2(dim)),int2(0,0),int2(dim)-1),0)).x;
 }
@@ -177,13 +185,13 @@ void main(uint3 id : SV_DispatchThreadID)
     // Less than a pixel of motion: nothing to blur.
     if (len * float(height) < 1.0)
     {
-        target[id.xy] = here;
+        target[id.xy] = float4(disperse(uv,here.rgb),here.a);
         return;
     }
 
     // Unified centered shutter, with silhouette-aware color sampling.
     float2 size=float2(width,height);
-    const int n=32;
+    const int n=samples>=12.0?16:8;
     float jitter=noise(id.xy,0)-0.5;
     const float reject=0.0;
     float z=hasDepth?depth_at(uv,uint2(dw,dh)):0;
@@ -237,5 +245,5 @@ void main(uint3 id : SV_DispatchThreadID)
     }
     float coverage=lerp(1,saturate(total/max(1e-5,nominal*.30)),reject);
     float3 color=total>1e-5?lerp(here.rgb,sum/total,coverage):here.rgb;
-    target[id.xy]=float4(color,here.a);
+    target[id.xy]=float4(max(0.0,color+disperse(uv,here.rgb)-here.rgb),here.a);
 }
