@@ -108,7 +108,7 @@ bool sky_motion(float2 uv, out float2 m)
 float3 disperse(float2 uv,float3 center){
     if(layout1.z<=0.0)return center;
     float2 r=uv-0.5;
-    float2 o=r*dot(r,r)*(0.003*layout1.z);
+    float2 o=r*dot(r,r)*(0.012*layout1.z);
     center.r=source.SampleLevel(linear_clamp,saturate(uv+o),0).r;
     center.b=source.SampleLevel(linear_clamp,saturate(uv-o),0).b;
     return center;
