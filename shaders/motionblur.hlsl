@@ -189,63 +189,32 @@ void main(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    // Unified centered shutter, with silhouette-aware color sampling.
+    // Experimental adaptive reconstruction. Preserve sky and invalid-vector
+    // samples rather than imposing hard sky/geometry boundaries.
     float2 size=float2(width,height);
     const int n=samples>=12.0?16:8;
     float jitter=noise(id.xy,0)-0.5;
-    const float reject=0.0;
-    float z=hasDepth?depth_at(uv,uint2(dw,dh)):0;
-    float3 sum=0;float total=0,nominal=0;
+    float2 centerMotion=m*size;
+    float3 center=disperse(uv,here.rgb);
+    float3 sum=center*0.75; float total=0.75;
     [loop] for(int i=0;i<n;++i){
-        float t=(float(i)+.5+jitter)/n-.5;
+        float t=(float(i)+0.5+jitter)/float(n)-0.5;
         float2 tap=uv+v*t;
         if(any(tap<0)||any(tap>1))continue;
-        float shutter=lerp(1.0,.55+.45*cos(3.14159265*t),reject);
-        float boundary=0;
-        if(reject>0){
-            float2 tv;bool tapSky;
-            bool tapValid=motion_at(tap,uint2(mw,mh),uint2(dw,dh),tv,tapSky);
-            if(sky_detect>.5&&tapSky!=is_sky)continue;
-            if(tapValid){
-                float2 a=m*size,b=tv*size;
-                float mismatch=length(a-b)/max(2.0,max(length(a),length(b)));
-                boundary=.85*smoothstep(.30,.95,mismatch);
-            }else boundary=.8;
-            if(hasDepth){
-                float d=depth_at(tap,uint2(dw,dh));
-                float edge=abs(d-z)/max(1e-4,max(abs(d),abs(z)));
-                boundary=max(boundary,.75*smoothstep(.08,.45,edge));
-            }
+        float2 tm; bool ts;
+        bool tv=motion_at(tap,uint2(mw,mh),uint2(dw,dh),tm,ts);
+        float compatibility=1.0;
+        if(tv && valid && ts==is_sky){
+            float2 neighbor=tm*size;
+            float delta=length(neighbor-centerMotion);
+            float tolerance=1.5+0.20*max(length(centerMotion),length(neighbor));
+            compatibility=1.0-smoothstep(tolerance,3.0*tolerance,delta);
         }
-        // Validate every bilinear footprint at a sky/land boundary, not only
-        // the tap center: otherwise linear filtering can reintroduce bleeding.
+        float w=compatibility*(1.0-0.9*abs(t));
         float3 color=source.SampleLevel(linear_clamp,tap,0).rgb;
-        if(reject>0&&sky_detect>.5){
-            float2 q=tap*size-.5;int2 b=int2(floor(q));float2 f=frac(q);
-            float3 clean=0;float accepted=0;
-            [unroll]for(int y=0;y<2;++y)[unroll]for(int x=0;x<2;++x){
-                int2 p=clamp(b+int2(x,y),int2(0,0),int2(width,height)-1);
-                float2 puv=(float2(p)+.5)/size;
-                float d=depth_at(puv,uint2(dw,dh));
-                float4 dp_=cb6[(int)layout1.x];
-                bool ps=(d >= (dp_.x-dp_.y)/(dp_.z-dp_.w));
-                float k=(x?f.x:1-f.x)*(y?f.y:1-f.y);
-                if(ps==is_sky){clean+=source.Load(int3(p,0)).rgb*k;accepted+=k;}
-            }
-            if(accepted<1e-5)continue;
-            color=clean/accepted;
-        }
-        float keep=1-saturate(boundary);
-        float weight=shutter*lerp(1,max(.005,keep*keep),reject);
-        int2 pt=clamp(int2(tap*size),int2(0,0),int2(width,height)-1);
-        float3 pointColor=source.Load(int3(pt,0)).rgb;
-        // At a sky boundary retain the masked bilinear result.
-        if(sky_detect<.5)color=lerp(color,pointColor,reject*smoothstep(.15,.65,boundary));
-        // Disperse each accepted shutter tap, never the sharp frame after accumulation.
-        sum+=disperse(tap,color)*weight;total+=weight;nominal+=shutter;
+        sum+=disperse(tap,color)*w;
+        total+=w;
     }
-    float coverage=lerp(1,saturate(total/max(1e-5,nominal*.30)),reject);
-    float3 center=disperse(uv,here.rgb);
-    float3 color=total>1e-5?lerp(center,sum/total,coverage):center;
+    float3 color=sum/total;
     target[id.xy]=float4(max(0.0,color),here.a);
 }
