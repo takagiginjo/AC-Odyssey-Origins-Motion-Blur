@@ -190,7 +190,7 @@ void main(uint3 id : SV_DispatchThreadID)
     }
 
     // Experimental adaptive reconstruction. Preserve sky and invalid-vector
-    // samples rather than imposing hard sky/geometry boundaries.
+    // samples using the same velocity comparison across sky/geometry boundaries.
     float2 size=float2(width,height);
     const int n=samples>=12.0?16:8;
     float jitter=noise(id.xy,0)-0.5;
@@ -204,7 +204,7 @@ void main(uint3 id : SV_DispatchThreadID)
         float2 tm; bool ts;
         bool tv=motion_at(tap,uint2(mw,mh),uint2(dw,dh),tm,ts);
         float compatibility=1.0;
-        if(tv && valid && ts==is_sky){
+        if(tv && valid){
             float2 neighbor=tm*size;
             float delta=length(neighbor-centerMotion);
             float tolerance=1.5+0.20*max(length(centerMotion),length(neighbor));
